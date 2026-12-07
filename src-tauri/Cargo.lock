@@ -66,7 +66,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "aws-config",

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.16](https://github.com/bucketdock/bucketdock/compare/v0.1.15...v0.1.16) (2026-12-07)
+
+
+### Bug Fixes
+
+* update packages, fix packages vulnerabilities ([5ae76ac](https://github.com/bucketdock/bucketdock/commit/5ae76ac4f0c39efe323cc25a0780cc22c7921309))
+
 ## [0.1.15](https://github.com/bucketdock/bucketdock/compare/v0.1.14...v0.1.15) (2026-11-08)
 
 
