@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.18](https://github.com/bucketdock/bucketdock/compare/v0.1.17...v0.1.18) (2026-12-18)
+
+
+### Features
+
+* add basic update check ([cc0e0a5](https://github.com/bucketdock/bucketdock/commit/cc0e0a53dac3ee67a619dcf0477551fd4780898f))
+
 ## [0.1.17](https://github.com/bucketdock/bucketdock/compare/v0.1.16...v0.1.17) (2026-12-18)
 
 
