@@ -1,5 +1,5 @@
-use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::error::{Error, Result};
 
@@ -77,14 +77,16 @@ pub struct ObjectMetadata {
     pub content_language: Option<String>,
     pub metadata: std::collections::HashMap<String, String>,
     pub size: i64,
-    pub last_modified: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_modified: Option<OffsetDateTime>,
     pub etag: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BucketInfo {
     pub name: String,
-    pub creation_date: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub creation_date: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -92,7 +94,8 @@ pub struct ObjectInfo {
     /// Full S3 key (includes prefix).
     pub key: String,
     pub size: i64,
-    pub last_modified: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_modified: Option<OffsetDateTime>,
     pub etag: Option<String>,
     /// e.g. STANDARD, INTELLIGENT_TIERING, GLACIER, ...
     pub storage_class: Option<String>,
@@ -122,8 +125,8 @@ pub struct ListPage {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn aws_dt_to_chrono(dt: &aws_smithy_types::DateTime) -> Option<DateTime<Utc>> {
-    Utc.timestamp_opt(dt.secs(), dt.subsec_nanos()).single()
+fn aws_timestamp(dt: &aws_smithy_types::DateTime) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(dt.as_nanos()).ok()
 }
 
 /// Percent-encode a path key, preserving "/" as segment separator.
@@ -222,7 +225,7 @@ impl S3Client {
             .iter()
             .map(|b| BucketInfo {
                 name: b.name().unwrap_or("").to_string(),
-                creation_date: b.creation_date().and_then(aws_dt_to_chrono),
+                creation_date: b.creation_date().and_then(aws_timestamp),
             })
             .collect();
 
@@ -277,7 +280,7 @@ impl S3Client {
             files.push(ObjectInfo {
                 key: key.to_string(),
                 size: obj.size().unwrap_or(0),
-                last_modified: obj.last_modified().and_then(aws_dt_to_chrono),
+                last_modified: obj.last_modified().and_then(aws_timestamp),
                 etag: obj.e_tag().map(|s| s.trim_matches('"').to_string()),
                 storage_class: obj.storage_class().map(|sc| sc.as_str().to_string()),
             });
@@ -464,7 +467,7 @@ impl S3Client {
                 all.push(ObjectInfo {
                     key: obj.key().unwrap_or("").to_string(),
                     size: obj.size().unwrap_or(0),
-                    last_modified: obj.last_modified().and_then(aws_dt_to_chrono),
+                    last_modified: obj.last_modified().and_then(aws_timestamp),
                     etag: obj.e_tag().map(|s| s.trim_matches('"').to_string()),
                     storage_class: obj.storage_class().map(|sc| sc.as_str().to_string()),
                 });
@@ -655,7 +658,7 @@ impl S3Client {
                 })
                 .unwrap_or_default(),
             size: resp.content_length().unwrap_or(0),
-            last_modified: resp.last_modified().and_then(aws_dt_to_chrono),
+            last_modified: resp.last_modified().and_then(aws_timestamp),
             etag: resp.e_tag().map(|s| s.trim_matches('"').to_string()),
         })
     }
@@ -1144,9 +1147,23 @@ mod tests {
     }
 
     #[test]
-    fn aws_dt_to_chrono_converts_epoch_seconds() {
-        let dt = aws_smithy_types::DateTime::from_secs(1_735_689_600);
-        let out = aws_dt_to_chrono(&dt).expect("timestamp should convert");
-        assert_eq!(out.timestamp(), 1_735_689_600);
+    fn bucket_dates_serialize_as_utc_strings_or_null() {
+        let mut bucket = BucketInfo {
+            name: "test".into(),
+            creation_date: None,
+        };
+        assert!(serde_json::to_value(&bucket).unwrap()["creation_date"].is_null());
+
+        for (nanos, expected) in [
+            (0, "2025-01-01T00:00:00Z"),
+            (123_456_789, "2025-01-01T00:00:00.123456789Z"),
+        ] {
+            let dt = aws_smithy_types::DateTime::from_secs_and_nanos(1_735_689_600, nanos);
+            bucket.creation_date = aws_timestamp(&dt);
+            assert_eq!(
+                serde_json::to_value(&bucket).unwrap()["creation_date"],
+                expected
+            );
+        }
     }
 }

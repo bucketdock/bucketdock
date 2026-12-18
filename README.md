@@ -174,8 +174,8 @@ If a connection was created before native Keychain persistence was enabled, edit
 ### Prerequisites
 
 - macOS
-- Node.js 22.14+ (22.x), or 24+
-- pnpm 10.34.9 (pinned in `package.json`)
+- Node.js 22.24+ (22.x), 24.24+ (24.x), or 26.15.1+
+- pnpm 10.34.10 (pinned in `package.json`)
 - Rust 1.94.1+ (required by the AWS SDK)
 - Tauri prerequisites for macOS
 
