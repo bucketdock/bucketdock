@@ -5,6 +5,7 @@ mod commands_transfers;
 mod error;
 mod s3;
 mod state;
+mod updates;
 
 use tauri::menu::{
     AboutMetadata, AboutMetadataBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem,
@@ -44,8 +45,11 @@ pub fn run() {
           .build();
 
       // App submenu (macOS shows this with the bundle name)
+      let check_updates = MenuItemBuilder::with_id("app:check_updates", "Check for Updates…")
+          .build(app_handle)?;
       let app_submenu = SubmenuBuilder::new(app_handle, "BucketDock")
           .item(&PredefinedMenuItem::about(app_handle, Some("About BucketDock"), Some(about_metadata))?)
+          .item(&check_updates)
           .separator()
           .item(&PredefinedMenuItem::services(app_handle, None)?)
           .separator()
@@ -132,9 +136,10 @@ pub fn run() {
       app_handle.set_menu(menu)?;
 
       // Wire menu events
-      app_handle.on_menu_event(|app, event| {
+      app_handle.on_menu_event(move |app, event| {
           let id = event.id().0.as_str();
           match id {
+              "app:check_updates" => updates::check(check_updates.clone()),
               // Help links open in the default browser
               "help:website" => { let _ = open_external(app, WEBSITE_URL); }
               "help:docs" => { let _ = open_external(app, DOCS_URL); }

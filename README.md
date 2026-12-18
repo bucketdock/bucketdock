@@ -27,6 +27,13 @@ Current builds are ad-hoc signed but not Apple-notarized. macOS may block them a
 
 Official signed and notarized builds are planned later.
 
+### Updating BucketDock
+
+Choose **BucketDock → Check for Updates…** to check GitHub for a newer release.
+**Download Update** opens the matching DMG in your browser. Finish any transfers,
+quit BucketDock, then open the DMG and drag BucketDock into Applications.
+Choose **Replace** when prompted.
+
 ## Implemented Features
 
 ### Connections

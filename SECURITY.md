@@ -12,9 +12,8 @@ credentials and what trust assumptions the application makes.
   filter) is stored in a plain JSON file at:
   `~/Library/Application Support/BucketDock/connections.json`
 - Credentials are **only ever sent to the S3 endpoint you configured** to sign
-  AWS SigV4 API requests. No telemetry. No third-party services.
-- The app is fully **local-first** and runs offline (apart from talking to the
-  S3 endpoint).
+  AWS SigV4 API requests. No telemetry.
+- The app is **local-first**. Update checks contact GitHub only on request.
 
 ## Where each piece of data lives
 
@@ -32,6 +31,9 @@ returned to the frontend over the IPC boundary.
 
 ## Network surface
 
+- **Check for Updates…** fetches public release metadata from `api.github.com`
+  over HTTPS without sending connection details or credentials. Downloads open
+  in your browser after confirmation. Installation is manual.
 - All S3 API calls go through `aws-sdk-s3` over **HTTPS** by default.
 - AWS Signature V4 is used; **secrets never leave the device on the wire** —
   only HMAC signatures derived from them.
