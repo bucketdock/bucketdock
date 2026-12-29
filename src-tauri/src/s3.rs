@@ -314,8 +314,20 @@ impl S3Client {
     }
 
     pub async fn download_file(&self, bucket: &str, key: &str, local_path: &str) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
+        self.download_with_progress(bucket, key, local_path, None, |_, _| {})
+            .await?;
+        Ok(())
+    }
 
+    pub async fn download_with_progress(
+        &self,
+        bucket: &str,
+        key: &str,
+        local_path: &str,
+        download_root: Option<&str>,
+        progress: impl FnMut(u64, u64) + Send,
+    ) -> Result<u64> {
+        let destination = crate::downloads::Download::start(local_path, download_root)?;
         let resp = self
             .client
             .get_object()
@@ -324,18 +336,8 @@ impl S3Client {
             .send()
             .await
             .map_err(fmt_sdk_err)?;
-
-        let data = resp
-            .body
-            .collect()
-            .await
-            .map_err(fmt_sdk_err)?
-            .into_bytes();
-
-        let mut file = tokio::fs::File::create(local_path).await?;
-        file.write_all(&data).await?;
-
-        Ok(())
+        let expected = resp.content_length().and_then(|n| u64::try_from(n).ok());
+        destination.write(resp.body, expected, progress).await
     }
 
     /// Open a streaming reader over an object body. Used by the transfer
@@ -548,9 +550,6 @@ impl S3Client {
         prefix: &str,
         local_dir: &str,
     ) -> Result<(u64, u64)> {
-        use std::path::Path;
-        use tokio::io::AsyncWriteExt;
-
         let objects = self.list_all_keys(bucket, prefix).await?;
         let mut file_count: u64 = 0;
         let mut total_bytes: u64 = 0;
@@ -560,42 +559,10 @@ impl S3Client {
             if key.ends_with('/') {
                 continue;
             }
-            let relative = key.strip_prefix(prefix).unwrap_or(key.as_str());
-            if relative.is_empty() {
-                continue;
-            }
-
-            let mut local_path = Path::new(local_dir).to_path_buf();
-            for seg in relative.split('/') {
-                if !seg.is_empty() {
-                    local_path = local_path.join(seg);
-                }
-            }
-
-            if let Some(parent) = local_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-
-            let resp = self
-                .client
-                .get_object()
-                .bucket(bucket)
-                .key(key)
-                .send()
-                .await
-                .map_err(fmt_sdk_err)?;
-
-            let data = resp
-                .body
-                .collect()
-                .await
-                .map_err(fmt_sdk_err)?
-                .into_bytes();
-
-            let size = data.len() as u64;
-            let mut file = tokio::fs::File::create(&local_path).await?;
-            file.write_all(&data).await?;
-
+            let relative = crate::downloads::folder_path(prefix, key)?;
+            let size = self
+                .download_with_progress(bucket, key, &relative, Some(local_dir), |_, _| {})
+                .await?;
             file_count += 1;
             total_bytes += size;
         }

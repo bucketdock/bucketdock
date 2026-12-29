@@ -170,46 +170,27 @@ pub async fn download_file_tracked(
     bucket: String,
     key: String,
     local_path: String,
+    download_root: Option<String>,
     transfer_id: String,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<()> {
-    let conn = state.get_connection(&connection_id).await?;
-    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-
-    // Best-effort total from HEAD; fall back to 0 if it fails.
-    let total = client
-        .get_object_metadata(&bucket, &key)
-        .await
-        .map(|m| m.size as u64)
-        .unwrap_or(0);
-
-    emit(&app, &transfer_id, "running", 0, total, None);
-
-    run_tracked(app.clone(), &state, transfer_id.clone(), total, move |app, id| async move {
-        let mut stream = client.get_object_stream(&bucket, &key).await?;
-        if let Some(parent) = std::path::Path::new(&local_path).parent() {
-            tokio::fs::create_dir_all(parent).await.ok();
-        }
-        let mut file = tokio::fs::File::create(&local_path).await?;
-        let mut loaded: u64 = 0;
-        let mut last_emit: u64 = 0;
-        while let Some(chunk) = stream
-            .next()
+    run_tracked(app, &state, transfer_id, 0, move |app, id| async move {
+        let conn = app.state::<AppState>().get_connection(&connection_id).await?;
+        // Wait inside the tracked task so queued downloads can be cancelled
+        // before opening a client, a directory descriptor or a partial file.
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let _slot = SLOTS.acquire().await.expect("download semaphore is never closed");
+        let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
+        client
+            .download_with_progress(
+                &bucket,
+                &key,
+                &local_path,
+                download_root.as_deref(),
+                |loaded, total| emit(&app, &id, "running", loaded, total, None),
+            )
             .await
-            .transpose()
-            .map_err(|e| Error::S3(e.to_string()))?
-        {
-            file.write_all(&chunk).await?;
-            loaded += chunk.len() as u64;
-            // Throttle events to ~256 KB to avoid flooding the IPC bridge.
-            if loaded - last_emit >= 256 * 1024 {
-                emit(&app, &id, "running", loaded, total.max(loaded), None);
-                last_emit = loaded;
-            }
-        }
-        file.flush().await?;
-        Ok(loaded)
     })
     .await
 }

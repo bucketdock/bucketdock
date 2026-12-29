@@ -81,6 +81,7 @@ dependencies = [
  "keyring",
  "log",
  "reqwest",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

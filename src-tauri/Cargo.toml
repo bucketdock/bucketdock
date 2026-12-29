@@ -46,4 +46,5 @@ uuid = { version = "1", features = ["v4", "serde"] }
 aws-smithy-types = "1"
 walkdir = "2"
 base64 = "0.22"
+rustix = { version = "1", features = ["fs"] }
 tempfile = "3"

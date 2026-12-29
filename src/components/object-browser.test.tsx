@@ -39,6 +39,7 @@ vi.mock("@/lib/tauri", async () => {
 });
 
 const enqueueUploadMock = vi.fn();
+const enqueueDownloadMock = vi.fn();
 const enqueueDeleteMock = vi.fn();
 vi.mock("@/store/transfers-store", () => ({
   useTransfersStore: Object.assign(
@@ -48,7 +49,7 @@ vi.mock("@/store/transfers-store", () => ({
       getState: () => ({
         items: [],
         enqueueUpload: enqueueUploadMock,
-        enqueueDownload: () => {},
+        enqueueDownload: enqueueDownloadMock,
         enqueueCopy: () => {},
         enqueueDelete: enqueueDeleteMock,
       }),
@@ -60,8 +61,10 @@ vi.mock("@/store/transfers-store", () => ({
 // Stub the Tauri dialog plugin so the file/folder pickers resolve to
 // deterministic paths in tests.
 const dialogOpenMock = vi.fn();
+const dialogSaveMock = vi.fn();
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: (...args: unknown[]) => dialogOpenMock(...args),
+  save: (...args: unknown[]) => dialogSaveMock(...args),
 }));
 
 const toastErrorMock = vi.fn();
@@ -115,8 +118,10 @@ beforeEach(() => {
   walkLocalFilesMock.mockReset();
   walkLocalFilesMock.mockResolvedValue([]);
   enqueueUploadMock.mockReset();
+  enqueueDownloadMock.mockReset();
   enqueueDeleteMock.mockReset();
   dialogOpenMock.mockReset();
+  dialogSaveMock.mockReset();
   toastErrorMock.mockReset();
   toastSuccessMock.mockReset();
   toastLoadingMock.mockReset();
@@ -547,6 +552,101 @@ describe("ObjectBrowser upload split button", () => {
     });
     expect(enqueueUploadMock).not.toHaveBeenCalled();
     expect(toastMessageMock).toHaveBeenCalledWith(expect.stringContaining("destination changed"));
+  });
+});
+
+describe("ObjectBrowser downloads", () => {
+  async function downloadRow(name: string) {
+    fireEvent.contextMenu(await screen.findByText(name));
+    fireEvent.click(await screen.findByRole("button", { name: "Download" }));
+  }
+
+  it("uses only the explicit Save path for a single file", async () => {
+    dialogSaveMock.mockResolvedValueOnce("/chosen/renamed.pdf");
+    render(<ObjectBrowser />);
+    await downloadRow("report.pdf");
+
+    await waitFor(() => expect(enqueueDownloadMock).toHaveBeenCalledTimes(1));
+    expect(dialogSaveMock).toHaveBeenCalledWith({ defaultPath: "report.pdf" });
+    const job = enqueueDownloadMock.mock.calls[0][0];
+    expect(job).toMatchObject({ key: "report.pdf", localPath: "/chosen/renamed.pdf" });
+    expect(job.downloadRoot).toBeUndefined();
+  });
+
+  it("keeps an inline subfolder root, queues its descendants and skips markers", async () => {
+    dialogOpenMock.mockResolvedValueOnce("/chosen");
+    listKeysUnderMock.mockResolvedValueOnce([
+      { key: "photos/2024/", size: 0 },
+      { key: "photos/2024/jan/image.jpg", size: 12 },
+      { key: "photos/2024/empty.txt", size: 0 },
+    ]);
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByTestId("disclosure-photos/"));
+    await downloadRow("2024");
+
+    await waitFor(() => expect(enqueueDownloadMock).toHaveBeenCalledTimes(2));
+    expect(listKeysUnderMock).toHaveBeenCalledWith("c1", "my-bucket", "photos/2024/");
+    expect(enqueueDownloadMock.mock.calls[0][0]).toMatchObject({
+      key: "photos/2024/jan/image.jpg",
+      localPath: "2024/jan/image.jpg",
+      downloadRoot: "/chosen",
+      total: 12,
+    });
+    expect(enqueueDownloadMock.mock.calls[1][0]).toMatchObject({
+      localPath: "2024/empty.txt",
+      total: 0,
+    });
+  });
+
+  it("keeps distinct prefix-relative paths for matching names in a mixed selection", async () => {
+    seedStore("photos/");
+    dialogOpenMock.mockResolvedValueOnce("/chosen");
+    listKeysUnderMock.mockResolvedValueOnce([{ key: "photos/2024/cover.jpg", size: 7 }]);
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByLabelText("Select all"));
+    fireEvent.click(screen.getByTestId("overflow-menu-trigger"));
+    const menu = await screen.findByTestId("overflow-menu");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Download" }));
+
+    await waitFor(() => expect(enqueueDownloadMock).toHaveBeenCalledTimes(2));
+    const jobs = enqueueDownloadMock.mock.calls.map(([job]) => job);
+    expect(jobs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ localPath: "cover.jpg", downloadRoot: "/chosen" }),
+      expect.objectContaining({ localPath: "2024/cover.jpg", downloadRoot: "/chosen" }),
+    ]));
+  });
+
+  it.each([
+    ["photos/../file", "Unsafe local path"],
+    ["photos//file", "Unsafe local path"],
+    ["outside/file", "outside the selected folder"],
+    ["photos/COVER.jpg", "Conflicting local paths"],
+    ["photos/cover.jpg/file", "Conflicting local paths"],
+  ])("rejects the entire plan for %s", async (key, reason) => {
+    dialogOpenMock.mockResolvedValueOnce("/chosen");
+    listKeysUnderMock.mockResolvedValueOnce([
+      { key: "photos/cover.jpg", size: 1 },
+      { key, size: 2 },
+    ]);
+    render(<ObjectBrowser />);
+    await downloadRow("photos");
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith(expect.stringContaining(reason)));
+    expect(enqueueDownloadMock).not.toHaveBeenCalled();
+  });
+
+  it("discards a folder listing when the user has switched buckets", async () => {
+    let finish!: (files: Array<{ key: string; size: number }>) => void;
+    listKeysUnderMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    dialogOpenMock.mockResolvedValueOnce("/chosen");
+    render(<ObjectBrowser />);
+    await downloadRow("photos");
+    await waitFor(() => expect(listKeysUnderMock).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      useAppStore.getState().selectBucket("another-bucket");
+      finish([{ key: "photos/cover.jpg", size: 1 }]);
+    });
+    expect(enqueueDownloadMock).not.toHaveBeenCalled();
+    expect(toastDismissMock).toHaveBeenCalled();
   });
 });
 

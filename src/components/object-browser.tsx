@@ -32,7 +32,6 @@ import {
   renameObject,
   renamePrefix,
   isTauri,
-  downloadFolder,
   headObjectContentTypes,
   listKeysUnder,
   walkLocalFiles,
@@ -84,6 +83,26 @@ function renameTarget(key: string, value: string) {
   const source = key.replace(/\/$/, "");
   const parent = source.slice(0, source.lastIndexOf("/") + 1);
   return parent + name + (key.endsWith("/") ? "/" : "");
+}
+
+// Check aliases and file-vs-directory conflicts before starting any jobs.
+function reserveDownloadPath(relative: string, paths: Map<string, "file" | "folder">) {
+  const segments = relative.split("/");
+  let path = "";
+  for (const [index, segment] of segments.entries()) {
+    if (!segment || segment === "." || segment === ".." ||
+        segment.includes("\\") || segment.includes("\0") || /^[a-z]:/i.test(segment)) {
+      throw new Error(`Unsafe local path “${relative}”.`);
+    }
+    const name = segment.normalize("NFC").toLowerCase();
+    path = path ? `${path}/${name}` : name;
+    const kind = index === segments.length - 1 ? "file" : "folder";
+    const existing = paths.get(path);
+    if (existing === "file" || (existing && kind === "file")) {
+      throw new Error(`Conflicting local paths at “${relative}”. Download separately.`);
+    }
+    paths.set(path, kind);
+  }
 }
 
 function shortDate(d: Date): string {
@@ -1074,98 +1093,84 @@ export default function ObjectBrowser() {
     };
   }, []);
 
-  const handleDownloadSingle = async (key: string) => {
-    if (!connId || !bucket) return;
-    const filename = fileBasename(key);
-    const { save: dialogSave } = await import("@tauri-apps/plugin-dialog");
-    const savePath = await dialogSave({ defaultPath: filename });
-    if (!savePath) return;
-    useTransfersStore.getState().enqueueDownload({
-      connectionId: connId,
-      bucket,
-      key,
-      localPath: savePath,
-      name: filename,
-      subtitle: `${bucket}/${key}`,
-    });
-  };
+  const handleDownload = async (keys: string[]) => {
+    if (!connId || !bucket || !keys.length || !isCurrentLocation()) return;
+    if (keys.some((key) => !visibleSizes.has(key) || !key.startsWith(prefix))) return;
 
-  const handleDownloadFolder = async (folderKey: string) => {
-    if (!connId || !bucket) return;
-    const { open: dialogOpen } = await import("@tauri-apps/plugin-dialog");
-    const dir = await dialogOpen({ directory: true });
-    if (!dir || Array.isArray(dir)) return;
-    const folderName =
-      folderKey.replace(/\/$/, "").split("/").pop() ?? "folder";
-    const toastId = toast.loading(`Downloading folder "${folderName}"…`);
     try {
-      const [fileCount, totalBytes] = await downloadFolder(
-        connId,
-        bucket,
-        folderKey,
-        dir as string,
-      );
-      toast.dismiss(toastId);
-      toast.success(
-        `Downloaded ${fileCount} file(s) (${formatSize(totalBytes)})`,
-      );
-    } catch (err) {
-      toast.dismiss(toastId);
-      toast.error(`Download failed: ${err}`);
-    }
-  };
-
-  const handleDownloadMultiple = async (keys: string[]) => {
-    if (!connId || !bucket) return;
-    const folderKeys = keys.filter((k) => isFolderKey(k));
-    const fileKeys = keys.filter((k) => !isFolderKey(k));
-    if (folderKeys.length === 0 && fileKeys.length === 0) {
-      toast.error("No items in selection to download");
-      return;
-    }
-    if (folderKeys.length === 0 && fileKeys.length === 1) {
-      handleDownloadSingle(fileKeys[0]);
-      return;
-    }
-    const { open: dialogOpen } = await import("@tauri-apps/plugin-dialog");
-    const dir = await dialogOpen({ directory: true });
-    if (!dir || Array.isArray(dir)) return;
-    const destDir = dir as string;
-
-    // Folders still go through the bulk command (no per-file progress yet),
-    // but files are routed through the transfer queue for live progress.
-    if (folderKeys.length > 0) {
-      const toastId = toast.loading(
-        `Downloading ${folderKeys.length} folder(s)…`,
-      );
-      let failed = 0;
-      for (const folderKey of folderKeys) {
-        try {
-          await downloadFolder(connId, bucket, folderKey, destDir);
-        } catch {
-          failed++;
-        }
+      const dialog = await import("@tauri-apps/plugin-dialog");
+      if (!isCurrentLocation()) return;
+      const enqueue = useTransfersStore.getState().enqueueDownload;
+      if (keys.length === 1 && !isFolderKey(keys[0])) {
+        // Only a native Save dialog can authorize replacing an existing file.
+        const key = keys[0];
+        const name = fileBasename(key);
+        const localPath = await dialog.save({ defaultPath: name });
+        if (!localPath || !isCurrentLocation()) return;
+        enqueue({
+          connectionId: connId,
+          bucket,
+          key,
+          localPath,
+          name,
+          subtitle: `${bucket}/${key}`,
+          total: visibleSizes.get(key),
+        });
+        return;
       }
-      toast.dismiss(toastId);
-      if (failed === 0)
-        toast.success(`Downloaded ${folderKeys.length} folder(s)`);
-      else
-        toast.error(
-          `${folderKeys.length - failed} succeeded, ${failed} failed`,
-        );
-    }
 
-    const enqueueDownload = useTransfersStore.getState().enqueueDownload;
-    for (const fileKey of fileKeys) {
-      const filename = fileBasename(fileKey);
-      enqueueDownload({
-        connectionId: connId,
-        bucket,
-        key: fileKey,
-        localPath: `${destDir}/${filename}`,
-        name: filename,
-        subtitle: `${bucket}/${fileKey}`,
+      const downloadRoot = await dialog.open({
+        directory: true,
+        title: "Choose a destination. Existing files are kept and new copies get numbered names.",
       });
+      if (!downloadRoot || Array.isArray(downloadRoot) || !isCurrentLocation()) return;
+      // Preserve the selected folder itself. For mixed selections keep the
+      // full path below the current view, including inline-expanded parents.
+      const offset = keys.length === 1
+        ? keys[0].slice(0, -1).lastIndexOf("/") + 1
+        : prefix.length;
+      const files: Array<{ key: string; localPath: string; total: number }> = [];
+      const paths = new Map<string, "file" | "folder">();
+      const toastId = toast.loading("Preparing downloads…");
+      try {
+        for (const selected of keys) {
+          const objects = isFolderKey(selected)
+            ? await listKeysUnder(connId, bucket, selected)
+            : [{ key: selected, size: visibleSizes.get(selected)! }];
+          if (!isCurrentLocation()) return;
+          for (const { key, size } of objects) {
+            if (!key.startsWith(selected)) {
+              throw new Error("The listing returned an object outside the selected folder.");
+            }
+            if (isFolderKey(key)) continue;
+            const localPath = key.slice(offset);
+            reserveDownloadPath(localPath, paths);
+            files.push({ key, localPath, total: size });
+          }
+        }
+      } finally {
+        toast.dismiss(toastId);
+      }
+      if (!files.length) {
+        toast.message("No files to download in the selected folders.");
+        return;
+      }
+      // Queue only after the entire selection passes validation. Rust enforces
+      // containment and an atomic no-overwrite check on the actual volume.
+      for (const file of files) {
+        enqueue({
+          ...file,
+          connectionId: connId,
+          bucket,
+          downloadRoot,
+          name: file.localPath,
+          subtitle: `${bucket}/${file.key}`,
+        });
+      }
+    } catch (error) {
+      if (isCurrentLocation()) {
+        toast.error(`Download failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   };
 
@@ -1278,10 +1283,7 @@ export default function ObjectBrowser() {
     items.push({
       label: "Download",
       icon: <Download className="w-3.5 h-3.5" />,
-      onClick: () => {
-        if (isFolder) handleDownloadFolder(key);
-        else handleDownloadSingle(key);
-      },
+      onClick: () => void handleDownload([key]),
     });
 
     // Copy works for files and folders (folders are expanded server-side
@@ -1334,16 +1336,7 @@ export default function ObjectBrowser() {
 
   // ── Header download handler ────────────────────────────────────────────────
 
-  const handleHeaderDownload = () => {
-    const keys = [...selection];
-    if (keys.length === 1 && isFolderKey(keys[0])) {
-      handleDownloadFolder(keys[0]);
-    } else if (keys.length === 1 && !isFolderKey(keys[0])) {
-      handleDownloadSingle(keys[0]);
-    } else {
-      handleDownloadMultiple(keys);
-    }
-  };
+  const handleHeaderDownload = () => void handleDownload([...selection]);
 
   // ── Early returns for empty states ─────────────────────────────────────────
 

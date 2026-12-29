@@ -2,6 +2,7 @@ mod connections;
 mod commands_conns;
 mod commands_s3;
 mod commands_transfers;
+mod downloads;
 mod error;
 mod s3;
 mod state;

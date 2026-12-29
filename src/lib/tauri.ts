@@ -339,6 +339,7 @@ export function downloadFileTracked(
   key: string,
   localPath: string,
   transferId: string,
+  downloadRoot?: string,
 ): Promise<void> {
   return call("download_file_tracked", {
     connectionId,
@@ -346,6 +347,7 @@ export function downloadFileTracked(
     key,
     localPath,
     transferId,
+    downloadRoot: downloadRoot ?? null,
   });
 }
 

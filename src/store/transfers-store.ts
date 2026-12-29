@@ -26,6 +26,7 @@ export interface TransferParams {
   bucket?: string;
   key?: string;
   localPath?: string;
+  downloadRoot?: string;
   // Copy (bucket-to-bucket)
   srcConnectionId?: string;
   srcBucket?: string;
@@ -70,6 +71,7 @@ interface TransfersStore {
     bucket: string;
     key: string;
     localPath: string;
+    downloadRoot?: string;
     name: string;
     subtitle?: string;
     total?: number;
@@ -314,6 +316,7 @@ async function startTransfer(t: Transfer) {
         t.params.key!,
         t.params.localPath!,
         t.id,
+        t.params.downloadRoot,
       );
     } else if (t.kind === "delete") {
       await deleteTracked(
@@ -378,6 +381,7 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
     bucket,
     key,
     localPath,
+    downloadRoot,
     name,
     subtitle,
     total,
@@ -391,7 +395,7 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
       status: "running",
       loaded: 0,
       total: total ?? 0,
-      params: { connectionId, bucket, key, localPath },
+      params: { connectionId, bucket, key, localPath, downloadRoot },
       createdAt: Date.now(),
     };
     set((s) => ({ items: [t, ...s.items], open: true }));
