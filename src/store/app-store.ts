@@ -40,6 +40,15 @@ interface AppStore {
   setBuckets: (connId: string, list: BucketInfo[]) => void;
 }
 
+// A profile edit can replace the endpoint or credentials without changing
+// the connection ID. Never reuse bucket/selection state from the old profile.
+function invalidateConnection(state: AppStore, id: string) {
+  const buckets = { ...state.buckets };
+  delete buckets[id];
+  if (state.selectedConnectionId !== id) return { buckets };
+  return { buckets, selectedBucket: null, prefix: "", back: [], forward: [] };
+}
+
 /**
  * Compute a state patch that pushes the current prefix onto `back` and
  * clears `forward` — the standard browser-history behavior whenever the
@@ -71,23 +80,30 @@ export const useAppStore = create<AppStore>()(
       forward: [],
       buckets: {},
 
-      setConnections: (list) => set({ connections: list }),
+      setConnections: (list) =>
+        set((s) => {
+          const id = s.selectedConnectionId;
+          if (id && !list.some((c) => c.id === id)) {
+            return { connections: list, ...invalidateConnection(s, id), selectedConnectionId: null };
+          }
+          return { connections: list };
+        }),
 
       addConnectionLocal: (conn) =>
         set((s) => ({ connections: [...s.connections, conn] })),
 
       updateConnectionLocal: (conn) =>
         set((s) => ({
+          ...invalidateConnection(s, conn.id),
           connections: s.connections.map((c) => (c.id === conn.id ? conn : c)),
         })),
 
       removeConnectionLocal: (id) =>
         set((s) => ({
+          ...invalidateConnection(s, id),
           connections: s.connections.filter((c) => c.id !== id),
           selectedConnectionId:
             s.selectedConnectionId === id ? null : s.selectedConnectionId,
-          selectedBucket:
-            s.selectedConnectionId === id ? null : s.selectedBucket,
         })),
 
       selectConnection: (id) =>

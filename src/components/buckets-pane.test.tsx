@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BucketInfo, Connection } from "@/lib/tauri";
 
 const { listBucketsMock } = vi.hoisted(() => ({ listBucketsMock: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 vi.mock("@/lib/tauri", async () => ({
   ...(await vi.importActual<typeof import("@/lib/tauri")>("@/lib/tauri")),
   listBuckets: listBucketsMock,
@@ -11,6 +12,7 @@ vi.mock("@/lib/tauri", async () => ({
 }));
 
 import BucketsPane from "./buckets-pane";
+import ConnectionsSidebar from "./connections-sidebar";
 import { useAppStore } from "@/store/app-store";
 
 const connections: Connection[] = ["c1", "c2"].map((id) => ({
@@ -39,6 +41,35 @@ beforeEach(() => {
 });
 
 describe("BucketsPane", () => {
+  it("shares the sidebar request and never auto-selects a bucket under another connection", async () => {
+    let finish!: (list: BucketInfo[]) => void;
+    listBucketsMock.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = resolve;
+    }));
+    render(<><ConnectionsSidebar /><BucketsPane connectionId="c1" /></>);
+    expect(listBucketsMock).toHaveBeenCalledTimes(1);
+    await act(async () => { useAppStore.getState().selectConnection("c2"); });
+    await act(async () => { finish([{ name: "first-only", creation_date: null }]); });
+    expect(useAppStore.getState().selectedBucket).toBeNull();
+    expect(useAppStore.getState().buckets.c2).toEqual([]);
+  });
+
+  it("ignores an old listing after an in-place profile edit", async () => {
+    let finish!: (list: BucketInfo[]) => void;
+    listBucketsMock.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = resolve;
+    }));
+    const updated = [{ name: "new", creation_date: null }];
+    listBucketsMock.mockResolvedValueOnce(updated);
+    render(<BucketsPane connectionId="c1" />);
+    await act(async () => {
+      useAppStore.getState().updateConnectionLocal({ ...connections[0], region: "eu-west-1" });
+    });
+    await act(async () => { finish([{ name: "old", creation_date: null }]); });
+    expect(useAppStore.getState().buckets.c1).toEqual(updated);
+    expect(screen.getByRole("button", { name: "new" })).toBeVisible();
+  });
+
   it("uses cached buckets until refreshed and lets the user select a new bucket", async () => {
     const user = userEvent.setup();
     useAppStore.setState({

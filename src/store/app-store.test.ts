@@ -219,6 +219,25 @@ describe("useAppStore connection CRUD", () => {
     expect(st.connections[1]).toEqual(c2);
   });
 
+  it("invalidates only the edited profile's bucket cache and active navigation", () => {
+    const c1 = { id: "c1", name: "First", ...base };
+    const c2 = { id: "c2", name: "Second", ...base };
+    useAppStore.setState({
+      connections: [c1, c2],
+      selectedConnectionId: c1.id,
+      selectedBucket: "old",
+      prefix: "photos/",
+      back: [""],
+      forward: ["photos/2024/"],
+      buckets: { c1: [{ name: "old", creation_date: null }], c2: [] },
+    });
+    useAppStore.getState().updateConnectionLocal({ ...c1, bucket_filter: "new" });
+    expect(useAppStore.getState()).toMatchObject({
+      selectedConnectionId: "c1", selectedBucket: null, prefix: "", back: [], forward: [],
+    });
+    expect(useAppStore.getState().buckets).toEqual({ c2: [] });
+  });
+
   it("removeConnectionLocal drops only the targeted id and clears selection if needed", () => {
     const c1 = { id: "c1", name: "Conn 1", ...base };
     const c2 = { id: "c2", name: "Conn 2", ...base };

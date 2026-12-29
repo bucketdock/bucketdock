@@ -4,7 +4,8 @@ import * as React from "react";
 import { HardDrive, RotateCw, Edit2 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 
-import { listBuckets, isTauri } from "@/lib/tauri";
+import { isTauri } from "@/lib/tauri";
+import { loadConnectionBuckets } from "@/lib/connection-buckets";
 import { friendlyConnectionError } from "@/lib/connection-errors";
 import { useAppStore } from "@/store/app-store";
 import { Button } from "@/components/ui/button";
@@ -45,7 +46,6 @@ export default function BucketsPane({ connectionId }: BucketsPaneProps) {
 
 function ConnectionBuckets({ connectionId }: BucketsPaneProps) {
   const buckets = useAppStore((s) => s.buckets[connectionId]);
-  const setBuckets = useAppStore((s) => s.setBuckets);
   const selectBucket = useAppStore((s) => s.selectBucket);
   const connection = useAppStore((s) =>
     s.connections.find((c) => c.id === connectionId),
@@ -57,17 +57,15 @@ function ConnectionBuckets({ connectionId }: BucketsPaneProps) {
   const loading = refreshing || (!buckets && !error && isTauri());
 
   const loadBuckets = React.useCallback(() => {
-    if (!isTauri()) return;
-    return listBuckets(connectionId)
-      .then((list) => {
-        setBuckets(connectionId, list);
-        setError(null);
-      })
+    if (!isTauri() || !connection) return;
+    return loadConnectionBuckets(connection)
+      .then(() => setError(null))
       .catch((e) => {
+        if (!useAppStore.getState().connections.includes(connection)) return;
         setError(typeof e === "string" ? e : (e as Error).message);
       })
       .finally(() => setRefreshing(false));
-  }, [connectionId, setBuckets]);
+  }, [connection]);
 
   function refresh() {
     if (!isTauri()) return;

@@ -21,6 +21,7 @@ import {
   type ContextMenuItem,
 } from "@/components/ui/context-menu";
 import { useAppStore } from "@/store/app-store";
+import { loadConnectionBuckets } from "@/lib/connection-buckets";
 import {
   isTauri,
   listBuckets,
@@ -52,9 +53,8 @@ export default function ConnectionsSidebar() {
     conn: Connection;
   } | null>(null);
 
-  // Track in-flight bucket fetches via ref to avoid effect re-entry
-  const fetchingRef = React.useRef<Set<string>>(new Set());
-  const [loadingIds, setLoadingIds] = React.useState<Set<string>>(new Set());
+  const selectedConnection = connections.find((c) => c.id === selectedConnectionId);
+  const [failedConnection, setFailedConnection] = React.useState<Connection | null>(null);
   const mounted = useHydrated();
 
   // Listen for the native macOS menu's "New Connection" action.
@@ -76,44 +76,29 @@ export default function ConnectionsSidebar() {
   }, []);
 
   React.useEffect(() => {
-    if (!selectedConnectionId) return;
-    if (useAppStore.getState().buckets[selectedConnectionId]) return;
-    if (fetchingRef.current.has(selectedConnectionId)) return;
-
-    const id = selectedConnectionId;
-    fetchingRef.current.add(id);
-    setLoadingIds((prev) => {
-      const s = new Set(prev);
-      s.add(id);
-      return s;
-    });
-
-    listBuckets(id)
+    if (!selectedConnection || useAppStore.getState().buckets[selectedConnection.id]) return;
+    let active = true;
+    loadConnectionBuckets(selectedConnection)
       .then((list) => {
-        useAppStore.getState().setBuckets(id, list);
-        // Auto-select the bucket if there's exactly one
-        if (list.length === 1 && !useAppStore.getState().selectedBucket) {
-          useAppStore.getState().selectBucket(list[0].name);
-          useAppStore.getState().setPrefix("");
+        const state = useAppStore.getState();
+        if (active && list.length === 1 && !state.selectedBucket &&
+            state.selectedConnectionId === selectedConnection.id &&
+            state.connections.includes(selectedConnection)) {
+          state.selectBucket(list[0].name);
         }
       })
       .catch(() => {
+        if (active) setFailedConnection(selectedConnection);
         // The right-hand BucketsPane renders the same error inline with
         // remediation guidance, so we deliberately don't toast here —
         // duplicating the message in two places is noisy and was confusing
         // users (especially with scoped tokens that can't call ListBuckets).
-      })
-      .finally(() => {
-        fetchingRef.current.delete(id);
-        setLoadingIds((prev) => {
-          const s = new Set(prev);
-          s.delete(id);
-          return s;
-        });
       });
-  }, [selectedConnectionId]);
+    return () => { active = false; };
+  }, [selectedConnection]);
 
   function handleConnectionClick(id: string) {
+    setFailedConnection(null);
     useAppStore.getState().selectConnection(id);
   }
 
@@ -199,8 +184,8 @@ export default function ConnectionsSidebar() {
         ) : (
           connections.map((conn) => {
             const isSelected = conn.id === selectedConnectionId;
-            const isLoading = loadingIds.has(conn.id);
             const connBuckets = buckets[conn.id] ?? null;
+            const isLoading = !connBuckets && failedConnection !== conn;
             const filteredBuckets = connBuckets;
 
             return (
