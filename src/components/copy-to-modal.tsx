@@ -18,15 +18,16 @@ import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/cn";
 import { useAppStore } from "@/store/app-store";
-import { useTransfersStore, type MoveBatchItem } from "@/store/transfers-store";
+import { useTransfersStore } from "@/store/transfers-store";
 import {
   listBuckets,
   listObjects,
-  listKeysUnder,
+  existingObjects,
   createFolder,
   type BucketInfo,
 } from "@/lib/tauri";
-import { normalizeDstPrefix, selfCopyReason } from "@/lib/copy-targets";
+import { targetKey, type CopyTarget } from "@/lib/copy-targets";
+import { checkedObjects, planTransfer } from "@/lib/transfer-plan";
 
 export interface CopyToModalProps {
   open: boolean;
@@ -36,6 +37,7 @@ export interface CopyToModalProps {
   srcBucket: string;
   /** Object keys to copy. Folders (keys ending in '/') are expanded recursively. */
   keys: string[];
+  sourceEtags?: ReadonlyMap<string, string | null>;
   mode?: "copy" | "move";
   /** Fired right after the queue has been populated, so the caller can
    *  refresh its view. Move-completion deletes happen asynchronously. */
@@ -68,6 +70,7 @@ function CopySession({
   srcConnectionId,
   srcBucket,
   keys,
+  sourceEtags,
   mode = "copy",
   onCompleted,
 }: CopyToModalProps) {
@@ -84,6 +87,7 @@ function CopySession({
   const generation = React.useRef(0);
   const requests = React.useRef(new Map<string, symbol>());
   const [profiles] = React.useState(connections);
+  const [snapshot] = React.useState(sourceEtags);
   const profilesCurrent = profiles === connections;
   const [bucketError, setBucketError] = React.useState(false);
   const [attempt, setAttempt] = React.useState(0);
@@ -249,178 +253,61 @@ function CopySession({
     }
   }
 
-  function blockingReason(): string | null {
-    return selfCopyReason({
-      srcConnectionId,
-      srcBucket,
-      srcPrefix,
-      selectedKeys: keys,
-      dstConnectionId: dstConnId,
-      dstBucket,
-      dstPrefixRaw: selectedPrefix,
-    });
-  }
+  const src = connections.find((c) => c.id === srcConnectionId);
+  const dst = connections.find((c) => c.id === dstConnId);
+  const alias = src && dst &&
+    src.endpoint?.replace(/\/+$/, "") === dst.endpoint?.replace(/\/+$/, "");
+  const target: CopyTarget = {
+    srcConnectionId, srcBucket, srcPrefix, selectedKeys: keys,
+    dstConnectionId: alias ? srcConnectionId : dstConnId,
+    dstBucket, dstPrefixRaw: selectedPrefix,
+  };
 
   async function handleConfirm() {
-    if (!ready || busy || !dstConnId || !dstBucket) {
-      toast.error("Pick a destination bucket.");
-      return;
-    }
+    if (busy || !ready || !src || !dst || !keys.length) return;
     const session = generation.current;
-    const reason = blockingReason();
-    if (reason) {
-      toast.error(reason);
-      return;
-    }
-    const dstPrefix = normalizeDstPrefix(selectedPrefix);
-
-    const fileKeys = keys.filter((k) => !k.endsWith("/"));
-    const folderKeys = keys.filter((k) => k.endsWith("/"));
-
+    const active = () => session === generation.current &&
+      profiles === useAppStore.getState().connections &&
+      srcPrefix === useAppStore.getState().prefix &&
+      srcConnectionId === useAppStore.getState().selectedConnectionId &&
+      srcBucket === useAppStore.getState().selectedBucket;
+    if (!active()) return;
     setExpanding(true);
-    let queued = 0;
     try {
+      const groups = await planTransfer(target, active, snapshot);
+      if (!active()) return;
+      const objects = checkedObjects(target, groups);
+      if (!objects.length) return;
+      const occupied = await existingObjects(dstConnId, dstBucket, objects.map((o) => o.dstKey));
+      if (!active()) return;
+      if (occupied.length) {
+        toast.error(`“${occupied[0]}” already exists. Choose another destination.`);
+        return;
+      }
+      const location = { srcConnectionId, srcBucket, dstConnectionId: dstConnId, dstBucket };
       if (mode === "move") {
-        const items: MoveBatchItem[] = [];
-        for (const key of fileKeys) {
-          const name = key.split("/").filter(Boolean).pop() ?? key;
-          const dstKey = dstPrefix + name;
-          if (
-            dstConnId === srcConnectionId &&
-            dstBucket === srcBucket &&
-            dstKey === key
-          ) {
-            continue;
-          }
-          items.push({
-            kind: "file",
-            srcKey: key,
-            dstConnectionId: dstConnId,
-            dstBucket,
-            dstKey,
-            name,
-            subtitle: `${srcBucket}/${key}  →  ${dstBucket}/${dstKey}`,
-          });
-          queued++;
-        }
-        for (const folderKey of folderKeys) {
-          const objects = await listKeysUnder(
-            srcConnectionId,
-            srcBucket,
-            folderKey,
-          );
-          if (session !== generation.current) return;
-          const folderName =
-            folderKey.replace(/\/$/, "").split("/").pop() ?? "folder";
-          const files: Extract<MoveBatchItem, { kind: "folder" }>["files"] = [];
-          for (const obj of objects) {
-            if (obj.key.endsWith("/")) continue;
-            const rel = obj.key.slice(folderKey.length);
-            if (!rel) continue;
-            const dstKey = `${dstPrefix}${folderName}/${rel}`;
-            if (
-              dstConnId === srcConnectionId &&
-              dstBucket === srcBucket &&
-              dstKey === obj.key
-            )
-              continue;
-            const name = rel.split("/").pop() ?? rel;
-            files.push({
-              srcKey: obj.key,
-              dstConnectionId: dstConnId,
-              dstBucket,
-              dstKey,
-              name,
-              subtitle: `${srcBucket}/${obj.key}  →  ${dstBucket}/${dstKey}`,
-            });
-            queued++;
-          }
-          items.push({ kind: "folder", srcFolderKey: folderKey, files });
-        }
-        if (items.length > 0) {
-          enqueueMove({ srcConnectionId, srcBucket, items });
-        }
+        enqueueMove({
+          ...location, objects,
+          name: groups.length === 1 ? groups[0].source : `${objects.length} objects`,
+          subtitle: `${srcBucket} → ${dstBucket}/${groups.length === 1 ? groups[0].target : selectedPrefix}`,
+        });
       } else {
-        for (const key of fileKeys) {
-          const name = key.split("/").filter(Boolean).pop() ?? key;
-          const dstKey = dstPrefix + name;
-          if (
-            dstConnId === srcConnectionId &&
-            dstBucket === srcBucket &&
-            dstKey === key
-          ) {
-            continue;
-          }
+        for (const { srcKey, dstKey, etag, sourceFolder } of objects) {
           enqueueCopy({
-            srcConnectionId,
-            srcBucket,
-            srcKey: key,
-            dstConnectionId: dstConnId,
-            dstBucket,
-            dstKey,
-            name,
-            subtitle: `${srcBucket}/${key}  →  ${dstBucket}/${dstKey}`,
+            ...location, srcKey, dstKey, etag, sourceFolder,
+            name: srcKey.split("/").filter(Boolean).pop() ?? srcKey,
+            subtitle: `${srcBucket}/${srcKey} → ${dstBucket}/${dstKey}`,
           });
-          queued++;
-        }
-        for (const folderKey of folderKeys) {
-          const objects = await listKeysUnder(
-            srcConnectionId,
-            srcBucket,
-            folderKey,
-          );
-          if (session !== generation.current) return;
-          const folderName =
-            folderKey.replace(/\/$/, "").split("/").pop() ?? "folder";
-          for (const obj of objects) {
-            if (obj.key.endsWith("/")) continue;
-            const rel = obj.key.slice(folderKey.length);
-            if (!rel) continue;
-            const dstKey = `${dstPrefix}${folderName}/${rel}`;
-            if (
-              dstConnId === srcConnectionId &&
-              dstBucket === srcBucket &&
-              dstKey === obj.key
-            )
-              continue;
-            const name = rel.split("/").pop() ?? rel;
-            enqueueCopy({
-              srcConnectionId,
-              srcBucket,
-              srcKey: obj.key,
-              dstConnectionId: dstConnId,
-              dstBucket,
-              dstKey,
-              name,
-              subtitle: `${srcBucket}/${obj.key}  →  ${dstBucket}/${dstKey}`,
-            });
-            queued++;
-          }
         }
       }
+      toast.success(`Queued ${objects.length} object${objects.length === 1 ? "" : "s"} to ${mode}.`);
+      onCompleted?.();
+      close();
     } catch (err) {
-      toast.error(
-        `Failed to expand folder: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      setExpanding(false);
-      return;
+      if (active()) toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (active()) setExpanding(false);
     }
-    setExpanding(false);
-    if (queued === 0) {
-      toast.error(
-        "Nothing to transfer — every item in the selection already exists at that destination.",
-      );
-      return;
-    }
-    if (mode === "move") {
-      toast.success(
-        `Queued ${queued} move transfer${queued === 1 ? "" : "s"} — sources will be removed once each copy completes.`,
-      );
-    } else {
-      toast.success(`Queued ${queued} copy transfer${queued === 1 ? "" : "s"}`);
-    }
-    onCompleted?.();
-    onClose();
   }
 
   const fileCount = keys.filter((k) => !k.endsWith("/")).length;
@@ -428,6 +315,10 @@ function CopySession({
   const destinationLabel = selectedPrefix
     ? `${dstBucket}/${selectedPrefix}`
     : `${dstBucket}/`;
+
+  const preview = keys.length === 1 && keys[0].startsWith(srcPrefix) && keys[0] !== srcPrefix
+    ? targetKey(target, keys[0])
+    : null;
 
   function renderNode(prefix: string, depth: number): React.ReactNode {
     const node = tree[prefix];
@@ -764,6 +655,10 @@ function CopySession({
           </span>
         </div>
 
+        {ready && preview && (
+          <p className="text-xs break-all">Final path <code>{dstBucket}/{preview}</code></p>
+        )}
+        {keys.length > 1 && <p className="text-xs">Keep folders · Paths are relative to the current folder.</p>}
         <div className="flex justify-end gap-2 mt-2">
           <Button variant="secondary" onClick={close}>Cancel</Button>
             <Button

@@ -637,7 +637,14 @@ export default function ObjectBrowser() {
         nextSeen.add(t.id);
         if (lastSeenDone.has(t.id)) continue;
         const params = t.params;
-        if (t.kind === "delete" && params.connectionId === c && params.bucket === b) {
+        if (t.kind === "move") {
+          const source = params.srcConnectionId === c && params.srcBucket === b;
+          const destination = params.dstConnectionId === c && params.dstBucket === b;
+          for (const item of params.moveObjects ?? []) {
+            if (source && item.srcKey.startsWith(p)) changedKeys.push(item.srcKey);
+            if (destination && item.dstKey.startsWith(p)) changedKeys.push(item.dstKey);
+          }
+        } else if (t.kind === "delete" && params.connectionId === c && params.bucket === b) {
           // A cancelled or failed batch can still have deleted earlier keys.
           for (const key of params.deleteKeys ?? []) {
             if (key.startsWith(p)) changedKeys.push(key);
@@ -662,7 +669,7 @@ export default function ObjectBrowser() {
   // ── Derived ────────────────────────────────────────────────────────────────
 
   const filtering = search.trim().length > 0;
-  const { visibleFolders, visibleFiles, visibleChildren, allKeys, rangeKeys, visibleSizes } = React.useMemo(() => {
+  const { visibleFolders, visibleFiles, visibleChildren, allKeys, rangeKeys, visibleSizes, visibleEtags } = React.useMemo(() => {
     const q = search.trim().toLowerCase();
     const matches = (key: string) => key.slice(prefix.length).toLowerCase().includes(q);
     const visibleChildren = new Map<string, ListPage>();
@@ -713,6 +720,7 @@ export default function ObjectBrowser() {
     // Filtered bulk actions can select loaded matching files, never a prefix.
     const rangeKeys: string[] = [];
     const visibleSizes = new Map<string, number>();
+    const visibleEtags = new Map<string, string | null>();
     function collectRows(rows: ListPage) {
       for (const folder of rows.folders) {
         if (!q) rangeKeys.push(folder);
@@ -723,6 +731,7 @@ export default function ObjectBrowser() {
       for (const file of rows.files) {
         rangeKeys.push(file.key);
         visibleSizes.set(file.key, file.size);
+        visibleEtags.set(file.key, file.etag);
       }
     }
     collectRows({ folders, files });
@@ -731,6 +740,7 @@ export default function ObjectBrowser() {
       visibleFiles: files,
       visibleChildren,
       visibleSizes,
+      visibleEtags,
       rangeKeys,
       allKeys: q ? rangeKeys : [...folders, ...files.map((f) => f.key)],
     };
@@ -2423,6 +2433,7 @@ export default function ObjectBrowser() {
           srcConnectionId={connId}
           srcBucket={bucket}
           keys={modal.keys}
+          sourceEtags={visibleEtags}
           mode={modal.mode}
           onCompleted={() => softRefresh()}
         />

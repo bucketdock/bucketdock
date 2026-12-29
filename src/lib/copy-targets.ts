@@ -25,27 +25,31 @@ export function normalizeDstPrefix(raw: string): string {
   return p.endsWith("/") ? p : p + "/";
 }
 
-/**
- * Returns a user-facing reason string when the copy would overwrite the
- * source files (same connection + bucket + a destination that resolves to
- * the source location), or null when the operation is safe to enqueue.
- *
- * This is intentionally a pure function — no toast, no IPC, no React.
- */
-export function selfCopyReason(t: CopyTarget): string | null {
-  if (t.dstConnectionId !== t.srcConnectionId) return null;
-  if (t.dstBucket !== t.srcBucket) return null;
-
-  const dst = normalizeDstPrefix(t.dstPrefixRaw);
-
-  // Copying back into the same folder = self-overwrite for every file.
-  if (dst === t.srcPrefix) {
-    return "Pick a different destination — copying the selection back into the same folder would overwrite the source files.";
+/** A single expanded row is relative to its own parent. Multiple rows
+ * retain their directory structure relative to the browser. */
+export function targetKey(t: CopyTarget, key: string): string {
+  const parent = t.selectedKeys.length === 1 ? browseUp(key) : t.srcPrefix;
+  if (!key.startsWith(parent) || key === parent) {
+    throw new Error("Selection changed. Select the objects again.");
   }
-  // Copying into one of the selected folders (or below it).
-  for (const k of t.selectedKeys) {
-    if (k.endsWith("/") && (dst === k || dst.startsWith(k))) {
-      return `The destination is inside "${k}", which is one of the items being copied. Pick a different folder.`;
+  return enterFolderPrefix(t.dstPrefixRaw) + key.slice(parent.length);
+}
+
+export function selfCopyReason(t: CopyTarget): string | null {
+  if (t.dstConnectionId !== t.srcConnectionId || t.dstBucket !== t.srcBucket) {
+    return null;
+  }
+  const sources = new Set(t.selectedKeys);
+  const folders = t.selectedKeys.filter((key) => key.endsWith("/"));
+  for (const key of sources) {
+    const target = targetKey(t, key);
+    if (sources.has(target)) {
+      return "Pick a different destination. This would overwrite the source.";
+    }
+    for (const folder of folders) {
+      if (target.startsWith(folder) || (target.endsWith("/") && folder.startsWith(target))) {
+        return `The destination overlaps the selected folder "${folder}".`;
+      }
     }
   }
   return null;

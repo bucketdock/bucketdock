@@ -3,6 +3,9 @@ use time::OffsetDateTime;
 
 use crate::error::{Error, Result};
 
+mod relocation;
+pub use relocation::{MoveSummary, ObjectTransfer, TransferMode};
+
 /// Classify a single S3 Contents entry against the listing prefix.
 ///
 /// Returns `(is_folder_placeholder, skip)`:
@@ -68,8 +71,12 @@ impl From<&crate::connections::Connection> for ConnectionLike {
 // Return types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObjectMetadata {
+    #[serde(skip)]
+    pub expires: Option<String>,
+    #[serde(skip)]
+    pub redirect: Option<String>,
     pub content_type: Option<String>,
     pub cache_control: Option<String>,
     pub content_disposition: Option<String>,
@@ -340,24 +347,6 @@ impl S3Client {
         destination.write(resp.body, expected, progress).await
     }
 
-    /// Open a streaming reader over an object body. Used by the transfer
-    /// queue so it can write to disk incrementally and emit progress.
-    pub async fn get_object_stream(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<aws_sdk_s3::primitives::ByteStream> {
-        let resp = self
-            .client
-            .get_object()
-            .bucket(bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(fmt_sdk_err)?;
-        Ok(resp.body)
-    }
-
     // -----------------------------------------------------------------------
     // Delete operations
     // -----------------------------------------------------------------------
@@ -427,27 +416,13 @@ impl S3Client {
             .put_object()
             .bucket(bucket)
             .key(&key)
+            .if_none_match("*")
             .body(ByteStream::from_static(b""))
             .send()
             .await
             .map_err(fmt_sdk_err)?;
 
         Ok(())
-    }
-
-    pub async fn rename_object(&self, bucket: &str, old_key: &str, new_key: &str) -> Result<()> {
-        let copy_source = format!("{}/{}", bucket, percent_encode_key(old_key));
-
-        self.client
-            .copy_object()
-            .bucket(bucket)
-            .copy_source(&copy_source)
-            .key(new_key)
-            .send()
-            .await
-            .map_err(fmt_sdk_err)?;
-
-        self.delete_object(bucket, old_key).await
     }
 
     // -----------------------------------------------------------------------
@@ -620,6 +595,8 @@ impl S3Client {
             .map_err(fmt_sdk_err)?;
 
         Ok(ObjectMetadata {
+            expires: resp.expires_string().map(str::to_owned),
+            redirect: resp.website_redirect_location().map(str::to_owned),
             content_type: resp.content_type().map(|s| s.to_string()),
             cache_control: resp.cache_control().map(|s| s.to_string()),
             content_disposition: resp.content_disposition().map(|s| s.to_string()),
@@ -633,7 +610,8 @@ impl S3Client {
                         .collect()
                 })
                 .unwrap_or_default(),
-            size: resp.content_length().unwrap_or(0),
+            size: resp.content_length().filter(|n| *n >= 0)
+                .ok_or_else(|| Error::S3("Missing or invalid object size".into()))?,
             last_modified: resp.last_modified().and_then(aws_timestamp),
             etag: resp.e_tag().map(|s| s.trim_matches('"').to_string()),
         })
@@ -712,19 +690,16 @@ impl S3Client {
     // Streaming upload with progress (multipart for large files)
     // -----------------------------------------------------------------------
 
-    /// Upload a local file emitting a callback for every bytes-written
-    /// milestone. For files larger than `part_size` a multipart upload is
-    /// used so each completed part fires a progress callback.
-    ///
-    /// Returns the total uploaded byte count. The caller is responsible for
-    /// translating the callback into transfer-queue events.
+    /// Return the provider's ETag as well as the byte count. Relocations must
+    /// be create-only and preserve the source headers on both upload paths.
     pub async fn upload_file_with_progress<F>(
         &self,
         bucket: &str,
         key: &str,
         local_path: &str,
+        source: Option<&ObjectMetadata>,
         mut on_progress: F,
-    ) -> Result<u64>
+    ) -> Result<(u64, Option<String>)>
     where
         F: FnMut(u64) + Send,
     {
@@ -734,33 +709,52 @@ impl S3Client {
         use std::path::Path;
         use tokio::io::AsyncReadExt;
 
-        let size = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
-        // S3 minimum part size is 5 MiB; use 8 MiB so we don't fragment too much.
+        let size = tokio::fs::metadata(local_path).await?.len();
         let part_size: u64 = 8 * 1024 * 1024;
-
-        // Small file \u2014 single PutObject.
+        let create_only = source.map(|_| "*".to_string());
+        let expires = source.and_then(|m| m.expires.as_deref())
+            .map(|value| aws_smithy_types::DateTime::from_str(
+                value, aws_smithy_types::date_time::Format::HttpDate,
+            ))
+            .transpose()
+            .map_err(|_| Error::S3("Cannot preserve the source Expires header".into()))?;
         if size <= part_size {
             let body = ByteStream::from_path(Path::new(local_path))
                 .await
                 .map_err(fmt_sdk_err)?;
-            self.client
+            let response = self.client
                 .put_object()
                 .bucket(bucket)
                 .key(key)
+                .set_if_none_match(create_only)
+                .set_content_type(source.and_then(|m| m.content_type.clone()))
+                .set_expires(expires)
+                .set_website_redirect_location(source.and_then(|m| m.redirect.clone()))
+                .set_cache_control(source.and_then(|m| m.cache_control.clone()))
+                .set_content_disposition(source.and_then(|m| m.content_disposition.clone()))
+                .set_content_encoding(source.and_then(|m| m.content_encoding.clone()))
+                .set_content_language(source.and_then(|m| m.content_language.clone()))
+                .set_metadata(source.map(|m| m.metadata.clone()))
                 .body(body)
                 .send()
                 .await
                 .map_err(fmt_sdk_err)?;
             on_progress(size);
-            return Ok(size);
+            return Ok((size, response.e_tag().map(str::to_owned)));
         }
 
-        // Multipart upload.
-        let create = self
-            .client
+        let create = self.client
             .create_multipart_upload()
             .bucket(bucket)
             .key(key)
+            .set_content_type(source.and_then(|m| m.content_type.clone()))
+            .set_expires(expires)
+            .set_website_redirect_location(source.and_then(|m| m.redirect.clone()))
+            .set_cache_control(source.and_then(|m| m.cache_control.clone()))
+            .set_content_disposition(source.and_then(|m| m.content_disposition.clone()))
+            .set_content_encoding(source.and_then(|m| m.content_encoding.clone()))
+            .set_content_language(source.and_then(|m| m.content_language.clone()))
+            .set_metadata(source.map(|m| m.metadata.clone()))
             .send()
             .await
             .map_err(fmt_sdk_err)?;
@@ -818,7 +812,7 @@ impl S3Client {
         }
         .await;
 
-        match result {
+        let result = match result {
             Ok(completed) => {
                 let mp = CompletedMultipartUpload::builder()
                     .set_parts(Some(completed))
@@ -828,77 +822,30 @@ impl S3Client {
                     .bucket(bucket)
                     .key(key)
                     .upload_id(&upload_id)
+                    .set_if_none_match(create_only)
                     .multipart_upload(mp)
                     .send()
                     .await
-                    .map_err(fmt_sdk_err)?;
-                Ok(size)
+                    .map(|out| (size, out.e_tag().map(str::to_owned)))
+                    .map_err(fmt_sdk_err)
             }
-            Err(e) => {
-                // Best-effort abort to avoid lingering multipart charges.
-                let _ = self
-                    .client
-                    .abort_multipart_upload()
-                    .bucket(bucket)
-                    .key(key)
-                    .upload_id(&upload_id)
-                    .send()
-                    .await;
-                Err(e)
-            }
+            Err(e) => Err(e),
+        };
+        if result.is_err() {
+            // A conditional write may also fail at completion.
+            let _ = self.client.abort_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(&upload_id)
+                .send()
+                .await;
         }
+        result
     }
 
     // -----------------------------------------------------------------------
     // Folder rename / move (same bucket) and cross-bucket folder copy
     // -----------------------------------------------------------------------
-
-    /// Rename / move a folder within the same bucket by copying every key
-    /// under `old_prefix` to the equivalent location under `new_prefix` and
-    /// then deleting the originals. Both prefixes must end with '/'.
-    pub async fn rename_prefix(
-        &self,
-        bucket: &str,
-        old_prefix: &str,
-        new_prefix: &str,
-    ) -> Result<u64> {
-        if !old_prefix.ends_with('/') || !new_prefix.ends_with('/') {
-            return Err(Error::Other("folder prefixes must end with '/'".into()));
-        }
-        if old_prefix == new_prefix {
-            return Ok(0);
-        }
-        if new_prefix.starts_with(old_prefix) {
-            return Err(Error::Other(
-                "cannot move a folder into itself".into(),
-            ));
-        }
-        let objects = self.list_all_keys(bucket, old_prefix).await?;
-        let mut count: u64 = 0;
-        for obj in &objects {
-            let suffix = obj.key.strip_prefix(old_prefix).unwrap_or("");
-            let new_key = format!("{}{}", new_prefix, suffix);
-            let copy_source = format!("{}/{}", bucket, percent_encode_key(&obj.key));
-            self.client
-                .copy_object()
-                .bucket(bucket)
-                .copy_source(&copy_source)
-                .key(&new_key)
-                .send()
-                .await
-                .map_err(fmt_sdk_err)?;
-            count += 1;
-        }
-        let keys: Vec<String> = objects.into_iter().map(|o| o.key).collect();
-        if !keys.is_empty() {
-            self.delete_objects(bucket, keys).await?;
-        }
-        // Also create a placeholder for the new folder if the old one was empty.
-        if count == 0 {
-            self.create_folder(bucket, new_prefix).await?;
-        }
-        Ok(count)
-    }
 
     /// List every (full) key under `prefix` for use by callers that want to
     /// enumerate folder contents (e.g. to fan out copy transfers).
@@ -1043,20 +990,7 @@ mod tests {
         );
     }
 
-    /// Mirrors the validation used by `rename_prefix` so we can exercise the
-    /// edge cases without standing up an S3 endpoint.
-    fn validate_rename_prefix(old_prefix: &str, new_prefix: &str) -> Result<()> {
-        if !old_prefix.ends_with('/') || !new_prefix.ends_with('/') {
-            return Err(Error::Other("folder prefixes must end with '/'".into()));
-        }
-        if old_prefix == new_prefix {
-            return Ok(());
-        }
-        if new_prefix.starts_with(old_prefix) {
-            return Err(Error::Other("cannot move a folder into itself".into()));
-        }
-        Ok(())
-    }
+    use super::relocation::validate_rename_prefix;
 
     #[test]
     fn rename_prefix_requires_trailing_slash() {

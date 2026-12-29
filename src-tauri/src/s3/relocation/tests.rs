@@ -1,0 +1,349 @@
+//! Run the AWS SDK against an in-memory, ordered script. Any unexpected
+//! request (including an extra LIST or an unconditional DELETE) fails the test.
+use super::{ObjectTransfer, S3Client, TransferMode};
+use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation};
+use aws_sdk_s3::primitives::ByteStream;
+use aws_smithy_runtime_api::client::http::{
+    http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpConnector,
+};
+use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+use aws_smithy_types::body::SdkBody;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug)]
+struct Step {
+    route: &'static str,
+    headers: Vec<(&'static str, &'static str)>,
+    pause: Option<tokio::sync::oneshot::Sender<()>>,
+    payload: Option<&'static [u8]>,
+    response: HttpResponse,
+}
+
+fn step(route: &'static str, status: u16, body: &'static str) -> Step {
+    Step {
+        route,
+        headers: Vec::new(),
+        pause: None,
+        payload: None,
+        response: HttpResponse::new(status.try_into().unwrap(), SdkBody::from(body)),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Script(Arc<Mutex<VecDeque<Step>>>);
+
+impl HttpConnector for Script {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let url = url::Url::parse(request.uri()).unwrap();
+        let route = format!("{} {}", request.method(), url.path());
+        let next = self
+            .0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| panic!("Unexpected request {route}"));
+        assert_eq!(route, next.route);
+        for (name, expected) in next.headers {
+            assert_eq!(
+                request.headers().get(name),
+                Some(expected),
+                "{route} {name}"
+            );
+        }
+        HttpConnectorFuture::new(async move {
+            if let Some(payload) = next.payload {
+                let body = ByteStream::new(request.into_body())
+                    .collect()
+                    .await
+                    .unwrap();
+                assert_eq!(body.into_bytes().as_ref(), payload);
+            }
+            if let Some(notify) = next.pause {
+                notify.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+            Ok(next.response)
+        })
+    }
+}
+
+impl Script {
+    fn client(&self) -> S3Client {
+        let connector = SharedHttpConnector::new(self.clone());
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version_latest()
+            .credentials_provider(Credentials::new("test", "example", None, None, "test"))
+            .region(Region::new("us-east-1"))
+            .endpoint_url("https://s3.invalid")
+            .force_path_style(true)
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+            .http_client(http_client_fn(move |_, _| connector.clone()))
+            .build();
+        S3Client {
+            client: aws_sdk_s3::Client::from_conf(config),
+        }
+    }
+
+    fn assert_finished(&self) {
+        let remaining = self.0.lock().unwrap();
+        assert!(
+            remaining.is_empty(),
+            "Missing request {:?}",
+            remaining.front()
+        );
+    }
+}
+
+fn script(steps: Vec<Step>) -> Script {
+    Script(Arc::new(Mutex::new(steps.into())))
+}
+
+const HEADERS: &[(&str, &str)] = &[
+    ("content-type", "text/plain"),
+    ("cache-control", "max-age=300"),
+    ("content-disposition", "inline"),
+    ("content-encoding", "identity"),
+    ("content-language", "en"),
+    ("x-amz-meta-owner", "test"),
+];
+
+fn head(route: &'static str, tag: &'static str) -> Step {
+    let mut result = step(route, 200, "");
+    let headers = result.response.headers_mut();
+    headers.insert("etag", tag);
+    headers.insert("content-length", "4");
+    for &(name, value) in HEADERS {
+        headers.insert(name, value);
+    }
+    result
+}
+
+fn listing() -> Step {
+    step(
+        "GET /source/",
+        200,
+        r#"<ListBucketResult>
+            <IsTruncated>false</IsTruncated>
+            <Contents><Key>old/a</Key><ETag>"src"</ETag><Size>4</Size></Contents>
+            <Contents><Key>old/b</Key><ETag>"src-b"</ETag><Size>4</Size></Contents>
+        </ListBucketResult>"#,
+    )
+}
+
+async fn rename(steps: Vec<Step>) -> crate::error::Result<u64> {
+    let s3 = script(steps);
+    let result = s3.client().rename_prefix("source", "old/", "new/").await;
+    s3.assert_finished();
+    result
+}
+
+fn copy(route: &'static str, source: &'static str, tag: &'static str) -> Step {
+    let mut copy = step(
+        route,
+        200,
+        r#"<CopyObjectResult><ETag>"dst"</ETag></CopyObjectResult>"#,
+    );
+    copy.headers = vec![
+        ("x-amz-copy-source", source),
+        ("x-amz-copy-source-if-match", tag),
+        ("if-none-match", "*"),
+    ];
+    copy
+}
+
+fn through_first_copy() -> Vec<Step> {
+    vec![
+        listing(),
+        step("HEAD /source/new/a", 404, ""),
+        head("HEAD /source/old/a", "\"src\""),
+        step("HEAD /source/new/b", 404, ""),
+        head("HEAD /source/old/b", "\"src-b\""),
+        copy("PUT /source/new/a", "source/old/a", "\"src\""),
+        head("HEAD /source/new/a", "\"dst\""),
+    ]
+}
+
+fn verified_copies() -> Vec<Step> {
+    let mut steps = through_first_copy();
+    steps.extend([
+        copy("PUT /source/new/b", "source/old/b", "\"src-b\""),
+        head("HEAD /source/new/b", "\"dst\""),
+    ]);
+    steps
+}
+
+fn delete(route: &'static str, tag: &'static str, status: u16) -> Step {
+    let mut request = step(route, status, "");
+    request.headers = vec![("if-match", tag)];
+    request
+}
+
+fn through_cleanup(last_status: u16) -> Vec<Step> {
+    let mut steps = verified_copies();
+    steps.extend([
+        head("HEAD /source/new/a", "\"dst\""),
+        head("HEAD /source/old/a", "\"src\""),
+        delete("DELETE /source/old/a", "\"src\"", 204),
+        head("HEAD /source/new/b", "\"dst\""),
+        head("HEAD /source/old/b", "\"src-b\""),
+        delete("DELETE /source/old/b", "\"src-b\"", last_status),
+    ]);
+    steps
+}
+
+#[tokio::test]
+async fn rename_deletes_only_original_manifest_keys_with_exact_conditions() {
+    // A later arrival under old/ must survive. No cleanup LIST or prefix
+    // delete is permitted after the first snapshot.
+    assert_eq!(rename(through_cleanup(204)).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn source_changed_since_listing_prevents_any_copy() {
+    let err = rename(vec![
+        listing(),
+        step("HEAD /source/new/a", 404, ""),
+        head("HEAD /source/old/a", "\"changed\""),
+    ])
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Source changed"), "{err}");
+}
+
+#[tokio::test]
+async fn existing_second_destination_prevents_any_copy() {
+    let err = rename(vec![
+        listing(),
+        step("HEAD /source/new/a", 404, ""),
+        head("HEAD /source/old/a", "\"src\""),
+        head("HEAD /source/new/b", "\"existing\""),
+    ])
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("new/b"), "{err}");
+}
+
+#[tokio::test]
+async fn failed_second_copy_does_not_remove_the_first_source() {
+    let mut steps = through_first_copy();
+    steps.push(step("PUT /source/new/b", 412, ""));
+    let err = rename(steps).await.unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("Verified 1 of 2 copies. All originals retained."));
+}
+
+#[tokio::test]
+async fn replaced_destination_after_verification_stops_cleanup() {
+    let mut steps = verified_copies();
+    steps.push(head("HEAD /source/new/a", "\"replacement\""));
+    let err = rename(steps).await.unwrap_err();
+    assert!(err.to_string().contains("Removed 0"), "{err}");
+}
+
+#[tokio::test]
+async fn same_etag_but_changed_source_metadata_stops_cleanup() {
+    let mut steps = verified_copies();
+    let mut modified = head("HEAD /source/old/a", "\"src\"");
+    modified
+        .response
+        .headers_mut()
+        .insert("x-amz-meta-owner", "updated");
+    steps.extend([head("HEAD /source/new/a", "\"dst\""), modified]);
+    let err = rename(steps).await.unwrap_err();
+    assert!(err.to_string().contains("Source changed"), "{err}");
+}
+
+#[tokio::test]
+async fn conditional_delete_failure_reports_partial_cleanup_without_fallback() {
+    let err = rename(through_cleanup(412)).await.unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("Removed 1") && message.contains("old/b"),
+        "{err}"
+    );
+}
+
+fn move_steps() -> Vec<Step> {
+    let mut get = step("GET /source/old/a", 200, "data");
+    get.headers = vec![("if-match", "\"src\"")];
+    let mut put = step("PUT /dest/new/a", 200, "");
+    put.headers = HEADERS.to_vec();
+    put.headers.push(("if-none-match", "*"));
+    put.payload = Some(b"data");
+    put.response.headers_mut().insert("etag", "\"dst\"");
+    vec![
+        step("HEAD /dest/new/a", 404, ""),
+        head("HEAD /source/old/a", "\"src\""),
+        get,
+        put,
+        head("HEAD /dest/new/a", "\"dst\""),
+        head("HEAD /dest/new/a", "\"dst\""),
+        head("HEAD /source/old/a", "\"src\""),
+        delete("DELETE /source/old/a", "\"src\"", 204),
+    ]
+}
+
+fn move_item() -> ObjectTransfer {
+    ObjectTransfer {
+        src_key: "old/a".into(),
+        dst_key: "new/a".into(),
+        etag: Some("src".into()),
+        source_folder: Some("old/".into()),
+    }
+}
+
+#[tokio::test]
+async fn move_preserves_body_and_metadata_and_verifies_destination_receipt() {
+    let s3 = script(move_steps());
+    let moved = s3
+        .client()
+        .transfer_objects(
+            "source",
+            &s3.client(),
+            "dest",
+            vec![move_item()],
+            TransferMode::Move(&super::MoveSummary::default()),
+            false,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved, 4);
+    s3.assert_finished();
+}
+
+#[tokio::test]
+async fn cancelling_at_each_request_stops_all_subsequent_io() {
+    for index in 0..move_steps().len() {
+        let mut steps = move_steps();
+        steps.truncate(index + 1);
+        let (notify, paused) = tokio::sync::oneshot::channel();
+        steps[index].pause = Some(notify);
+        let s3 = script(steps);
+        let client = s3.client();
+        let stats = Arc::new(super::MoveSummary::default());
+        let progress = stats.clone();
+        let task = tokio::spawn(async move {
+            client
+                .transfer_objects(
+                    "source",
+                    &client,
+                    "dest",
+                    vec![move_item()],
+                    TransferMode::Move(&progress),
+                    false,
+                    |_, _| {},
+                )
+                .await
+        });
+        paused.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let summary = stats.interrupted().unwrap();
+        assert!(summary.contains("Removed 0 originals"));
+        assert_eq!(summary.contains("in flight"), index == 7);
+        s3.assert_finished();
+    }
+}

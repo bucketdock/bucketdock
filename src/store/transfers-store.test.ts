@@ -1,244 +1,94 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-
-const cancelTransferMock = vi.fn().mockResolvedValue(undefined);
-const uploadFileTrackedMock = vi.fn().mockResolvedValue(undefined);
-const downloadFileTrackedMock = vi.fn().mockResolvedValue(undefined);
-const copyObjectTrackedMock = vi.fn().mockResolvedValue(undefined);
-const deleteObjectMock = vi.fn().mockResolvedValue(undefined);
-const deleteObjectsMock = vi.fn().mockResolvedValue(undefined);
-const deletePrefixMock = vi.fn().mockResolvedValue(undefined);
-const deleteTrackedMock = vi.fn().mockResolvedValue(undefined);
+import { useTransfersStore } from "@/store/transfers-store";
+import * as ipc from "@/lib/tauri";
 
 vi.mock("@/lib/tauri", () => ({
-  cancelTransfer: (...args: unknown[]) => cancelTransferMock(...args),
-  uploadFileTracked: (...args: unknown[]) => uploadFileTrackedMock(...args),
-  downloadFileTracked: (...args: unknown[]) => downloadFileTrackedMock(...args),
-  copyObjectTracked: (...args: unknown[]) => copyObjectTrackedMock(...args),
-  deleteObject: (...args: unknown[]) => deleteObjectMock(...args),
-  deleteObjects: (...args: unknown[]) => deleteObjectsMock(...args),
-  deletePrefix: (...args: unknown[]) => deletePrefixMock(...args),
-  deleteTracked: (...args: unknown[]) => deleteTrackedMock(...args),
+  cancelTransfer: vi.fn().mockResolvedValue(undefined),
+  downloadFileTracked: vi.fn().mockResolvedValue(undefined),
+  transferObjectsTracked: vi.fn().mockResolvedValue(undefined),
+  deleteTracked: vi.fn().mockResolvedValue(undefined),
+  deleteObject: vi.fn(),
+  deletePrefix: vi.fn(),
 }));
 
-vi.mock("sonner", () => ({
-  toast: {
-    error: vi.fn(),
-    success: vi.fn(),
-    loading: vi.fn(),
-    dismiss: vi.fn(),
-  },
-}));
-
-import { useTransfersStore } from "@/store/transfers-store";
+const store = useTransfersStore.getState;
+const move = {
+  srcConnectionId: "c1", srcBucket: "src",
+  dstConnectionId: "c2", dstBucket: "dst",
+  name: "photos/",
+  objects: [
+    { srcKey: "photos/", dstKey: "photos/", etag: "v1" },
+    { srcKey: "photos/a.jpg", dstKey: "photos/a.jpg", etag: "v2" },
+  ],
+};
 
 beforeEach(() => {
-  cancelTransferMock.mockClear();
-  copyObjectTrackedMock.mockClear();
-  deleteObjectMock.mockClear();
-  deletePrefixMock.mockClear();
-  // Reset the store between tests so transfer ids and item lists are fresh.
+  vi.clearAllMocks();
   useTransfersStore.setState({ items: [], open: false });
 });
 
-/** Wait for promise microtasks to flush so toast/delete side-effects land. */
-async function flush() {
-  await new Promise((r) => setTimeout(r, 0));
-}
-
-describe("transfersStore.enqueueMove — file items", () => {
-  it("schedules a deleteObject only after the corresponding copy completes", async () => {
-    useTransfersStore.getState().enqueueMove({
-      srcConnectionId: "c1",
-      srcBucket: "src",
-      items: [
-        {
-          kind: "file",
-          srcKey: "a.txt",
-          dstConnectionId: "c1",
-          dstBucket: "dst",
-          dstKey: "a.txt",
-          name: "a.txt",
-        },
-      ],
-    });
-
-    const tx = useTransfersStore.getState().items[0];
-    expect(tx).toBeDefined();
-    // Until the transfer reports done, the source must not be touched.
-    expect(deleteObjectMock).not.toHaveBeenCalled();
-
-    useTransfersStore.getState().applyProgress(tx.id, 100, 100, "done");
-    await flush();
-    expect(deleteObjectMock).toHaveBeenCalledWith("c1", "src", "a.txt");
-  });
-
-  it("does NOT delete the source when the copy fails", async () => {
-    useTransfersStore.getState().enqueueMove({
-      srcConnectionId: "c1",
-      srcBucket: "src",
-      items: [
-        {
-          kind: "file",
-          srcKey: "a.txt",
-          dstConnectionId: "c1",
-          dstBucket: "dst",
-          dstKey: "a.txt",
-          name: "a.txt",
-        },
-      ],
-    });
-
-    const tx = useTransfersStore.getState().items[0];
-    useTransfersStore.getState().applyProgress(tx.id, 0, 0, "failed", "boom");
-    await flush();
-    expect(deleteObjectMock).not.toHaveBeenCalled();
-  });
-
-  it("does NOT delete the source when the copy is cancelled", async () => {
-    useTransfersStore.getState().enqueueMove({
-      srcConnectionId: "c1",
-      srcBucket: "src",
-      items: [
-        {
-          kind: "file",
-          srcKey: "a.txt",
-          dstConnectionId: "c1",
-          dstBucket: "dst",
-          dstKey: "a.txt",
-          name: "a.txt",
-        },
-      ],
-    });
-
-    const tx = useTransfersStore.getState().items[0];
-    useTransfersStore.getState().applyProgress(tx.id, 0, 0, "cancelled");
-    await flush();
-    expect(deleteObjectMock).not.toHaveBeenCalled();
-  });
-});
-
-describe("transfersStore.enqueueMove — folder items", () => {
-  it("deletes the source prefix only after EVERY file in the folder copies successfully", async () => {
-    useTransfersStore.getState().enqueueMove({
-      srcConnectionId: "c1",
-      srcBucket: "src",
-      items: [
-        {
-          kind: "folder",
-          srcFolderKey: "photos/",
-          files: [
-            {
-              srcKey: "photos/a.jpg",
-              dstConnectionId: "c1",
-              dstBucket: "dst",
-              dstKey: "photos/a.jpg",
-              name: "a.jpg",
-            },
-            {
-              srcKey: "photos/b.jpg",
-              dstConnectionId: "c1",
-              dstBucket: "dst",
-              dstKey: "photos/b.jpg",
-              name: "b.jpg",
-            },
-          ],
-        },
-      ],
-    });
-
-    const items = useTransfersStore.getState().items;
-    expect(items).toHaveLength(2);
-
-    // First file done — folder still has work outstanding, no deletes yet.
-    useTransfersStore.getState().applyProgress(items[0].id, 100, 100, "done");
-    await flush();
-    expect(deletePrefixMock).not.toHaveBeenCalled();
-    // No per-file delete either: folder moves use a single deletePrefix at
-    // the end so we don't pay for N round-trips.
-    expect(deleteObjectMock).not.toHaveBeenCalled();
-
-    useTransfersStore.getState().applyProgress(items[1].id, 100, 100, "done");
-    await flush();
-    expect(deletePrefixMock).toHaveBeenCalledWith("c1", "src", "photos/");
-    expect(deleteObjectMock).not.toHaveBeenCalled();
-  });
-
-  it("leaves the source folder intact when at least one of its files fails to copy", async () => {
-    useTransfersStore.getState().enqueueMove({
-      srcConnectionId: "c1",
-      srcBucket: "src",
-      items: [
-        {
-          kind: "folder",
-          srcFolderKey: "photos/",
-          files: [
-            {
-              srcKey: "photos/a.jpg",
-              dstConnectionId: "c1",
-              dstBucket: "dst",
-              dstKey: "photos/a.jpg",
-              name: "a.jpg",
-            },
-            {
-              srcKey: "photos/b.jpg",
-              dstConnectionId: "c1",
-              dstBucket: "dst",
-              dstKey: "photos/b.jpg",
-              name: "b.jpg",
-            },
-          ],
-        },
-      ],
-    });
-
-    const items = useTransfersStore.getState().items;
-    useTransfersStore.getState().applyProgress(items[0].id, 100, 100, "done");
-    useTransfersStore
-      .getState()
-      .applyProgress(items[1].id, 0, 0, "failed", "boom");
-    await flush();
-
-    expect(deletePrefixMock).not.toHaveBeenCalled();
-  });
-
-  it("immediately deletes the source prefix for an empty folder", async () => {
-    useTransfersStore.getState().enqueueMove({
-      srcConnectionId: "c1",
-      srcBucket: "src",
-      items: [
-        {
-          kind: "folder",
-          srcFolderKey: "empty/",
-          files: [],
-        },
-      ],
-    });
-    await flush();
-    expect(deletePrefixMock).toHaveBeenCalledWith("c1", "src", "empty/");
-  });
-});
-
-describe("transfersStore.enqueueDelete", () => {
-  it("creates a delete transfer and invokes deleteTracked with reviewed keys only", async () => {
-    useTransfersStore.getState().enqueueDelete({
-      connectionId: "c1",
-      bucket: "b",
-      keys: ["a.txt", "b.txt", "photos/"],
-      name: "Delete 3 items",
-    });
-    await flush();
-
-    const items = useTransfersStore.getState().items;
-    expect(items).toHaveLength(1);
-    expect(items[0].kind).toBe("delete");
-    expect(items[0].name).toBe("Delete 3 items");
-
-    expect(deleteTrackedMock).toHaveBeenCalledTimes(1);
-    expect(deleteTrackedMock).toHaveBeenCalledWith(
-      "c1",
-      "b",
-      ["a.txt", "b.txt", "photos/"],
-      items[0].id,
+describe("move transfers", () => {
+  it("sends a fixed manifest and never deletes in response to progress", () => {
+    const id = store().enqueueMove(move);
+    expect(ipc.transferObjectsTracked).toHaveBeenCalledWith(
+      "c1", "src", "c2", "dst", move.objects, true, id,
     );
+    store().applyProgress(id, 100, 100, "done");
+    store().applyProgress(id, 0, 0, "running");
+    store().applyProgress(id, 100, 100, "done");
+    expect(store().items[0].status).toBe("done");
+    expect(ipc.deleteObject).not.toHaveBeenCalled();
+    expect(ipc.deletePrefix).not.toHaveBeenCalled();
   });
+
+  it("rejects an empty plan without touching either location", () => {
+    expect(() => store().enqueueMove({ ...move, objects: [] })).toThrow(/no objects/i);
+    expect(store().items).toHaveLength(0);
+    expect(ipc.transferObjectsTracked).not.toHaveBeenCalled();
+    expect(ipc.deletePrefix).not.toHaveBeenCalled();
+  });
+
+  it("waits for cancellation acknowledgement and ignores late completion", () => {
+    const id = store().enqueueMove(move);
+    store().cancel(id);
+    expect(ipc.cancelTransfer).toHaveBeenCalledWith(id);
+    expect(store().items[0]).toMatchObject({ status: "queued", cancelRequested: true });
+    store().applyProgress(id, 0, 0, "running");
+    expect(ipc.cancelTransfer).toHaveBeenCalledTimes(2);
+    expect(store().items[0]).toMatchObject({ status: "running", cancelRequested: true });
+    store().applyProgress(id, 20, 100, "cancelled");
+    store().applyProgress(id, 100, 100, "done");
+    expect(store().items[0].status).toBe("cancelled");
+    expect(ipc.deleteObject).not.toHaveBeenCalled();
+    expect(ipc.deletePrefix).not.toHaveBeenCalled();
+  });
+
+  it("requires a fresh review after a failed move", () => {
+    const id = store().enqueueMove(move);
+    store().applyProgress(id, 0, 0, "failed", "Source changed");
+    store().retry(id);
+    expect(ipc.transferObjectsTracked).toHaveBeenCalledTimes(1);
+    expect(store().items[0].error).toBe("Source changed");
+  });
+});
+
+it("sends only reviewed keys for deletion, including folder markers", () => {
+  const keys = ["a.txt", "photos/", "photos/a.jpg"];
+  const id = store().enqueueDelete({
+    connectionId: "c1", bucket: "b", keys, name: "Delete 3 items",
+  });
+  expect(ipc.deleteTracked).toHaveBeenCalledWith("c1", "b", keys, id);
+  store().applyProgress(id, 1, 3, "failed");
+  store().retry(id);
+  expect(ipc.deleteTracked).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the approved download root separate from an object path", () => {
+  const id = store().enqueueDownload({
+    connectionId: "c1", bucket: "b", key: "photos/a.jpg",
+    localPath: "photos/a.jpg", downloadRoot: "/tmp/example", name: "a.jpg",
+  });
+  expect(ipc.downloadFileTracked).toHaveBeenCalledWith(
+    "c1", "b", "photos/a.jpg", "photos/a.jpg", id, "/tmp/example",
+  );
 });

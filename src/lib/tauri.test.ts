@@ -101,14 +101,15 @@ describe("delete / mutate commands target the correct backend", () => {
       localPath: "/tmp/x",
       transferId: "tx-1",
     });
-    await tauri.copyObjectTracked("c1", "b1", "k1", "c2", "b2", "k2", "tx-2");
-    expect(invokeMock).toHaveBeenLastCalledWith("copy_object_tracked", {
+    const objects = [{ srcKey: "k1", dstKey: "k2", etag: "v1" }];
+    await tauri.transferObjectsTracked("c1", "b1", "c2", "b2", objects, true, "tx-2");
+    expect(invokeMock).toHaveBeenLastCalledWith("transfer_objects_tracked", {
       srcConnectionId: "c1",
       srcBucket: "b1",
-      srcKey: "k1",
+      objects,
       dstConnectionId: "c2",
       dstBucket: "b2",
-      dstKey: "k2",
+      moveSource: true,
       transferId: "tx-2",
     });
     await tauri.cancelTransfer("tx-2");

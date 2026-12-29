@@ -12,11 +12,13 @@ import userEvent from "@testing-library/user-event";
 const listBucketsMock = vi.fn();
 const listObjectsMock = vi.fn();
 const listKeysUnderMock = vi.fn();
+const existingObjectsMock = vi.fn();
 const createFolderMock = vi.fn();
 const enqueueCopyMock = vi.fn();
 const enqueueMoveMock = vi.fn();
 
 vi.mock("@/lib/tauri", () => ({
+  existingObjects: (...args: unknown[]) => existingObjectsMock(...args),
   listBuckets: (...args: unknown[]) => listBucketsMock(...args),
   listObjects: (...args: unknown[]) => listObjectsMock(...args),
   listKeysUnder: (...args: unknown[]) => listKeysUnderMock(...args),
@@ -80,6 +82,7 @@ beforeEach(() => {
   listBucketsMock.mockReset();
   listObjectsMock.mockReset();
   listKeysUnderMock.mockReset();
+  existingObjectsMock.mockReset().mockResolvedValue([]);
   createFolderMock.mockReset();
   enqueueCopyMock.mockReset();
   enqueueMoveMock.mockReset();
@@ -208,6 +211,7 @@ describe("CopyToModal Move mode", () => {
     renderModal({
       mode: "move",
       keys: ["report.pdf"],
+      sourceEtags: new Map([["report.pdf", "original"]]),
     });
 
     await user.click(await screen.findByTestId("copy-tree-row-photos/"));
@@ -219,11 +223,11 @@ describe("CopyToModal Move mode", () => {
     const batch = enqueueMoveMock.mock.calls[0][0];
     expect(batch.srcConnectionId).toBe("c1");
     expect(batch.srcBucket).toBe("src-bucket");
-    expect(batch.items).toHaveLength(1);
-    expect(batch.items[0]).toMatchObject({
-      kind: "file",
+    expect(batch.objects).toHaveLength(1);
+    expect(batch.objects[0]).toMatchObject({
       srcKey: "report.pdf",
       dstKey: "photos/report.pdf",
+      etag: "original",
     });
   });
 
@@ -285,7 +289,61 @@ describe("CopyToModal destination filter", () => {
   });
 });
 
-describe("destination scoping", () => {
+describe("transfer safety", () => {
+  async function submit(keys: string[], folder = "photos/") {
+    const user = userEvent.setup();
+    renderModal({ keys, mode: "move" });
+    await user.click(await screen.findByTestId("copy-tree-row-" + folder));
+    const submit = screen.getByTestId("copy-confirm-button");
+    await waitFor(() => expect(submit).toBeEnabled());
+    await user.click(submit);
+    return user;
+  }
+
+  it("blocks a nested move to the actual parent before listing the source", async () => {
+    await submit(["photos/2024/"]);
+    expect(listKeysUnderMock).not.toHaveBeenCalled();
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+  });
+
+  it("preserves paths when two selected files share a name", async () => {
+    await submit(["a/report.csv", "b/report.csv"]);
+    expect(existingObjectsMock).toHaveBeenCalledWith(
+      "c1", "src-bucket", ["photos/a/report.csv", "photos/b/report.csv"],
+    );
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([
+      { dstKey: "photos/a/report.csv" }, { dstKey: "photos/b/report.csv" },
+    ]);
+  });
+
+  it("moves empty folders as objects, including nested markers", async () => {
+    listKeysUnderMock.mockResolvedValue([{ key: "a/", etag: "v1" }, { key: "a/b/", etag: "v2" }]);
+    await submit(["a/"]);
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toEqual([
+      { sourceFolder: "a/", srcKey: "a/", dstKey: "photos/a/", etag: "v1" },
+      { sourceFolder: "a/", srcKey: "a/b/", dstKey: "photos/a/b/", etag: "v2" },
+    ]);
+  });
+
+  it("does not partially queue an empty or failed selection", async () => {
+    const user = await submit(["f", "missing/"]);
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+    listKeysUnderMock.mockRejectedValue(new Error("offline"));
+    await user.click(screen.getByTestId("copy-confirm-button"));
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+    expect(existingObjectsMock).not.toHaveBeenCalled();
+  });
+
+  it("revokes the plan when Escape closes a pending folder listing", async () => {
+    let finish!: (value: { key: string }[]) => void;
+    listKeysUnderMock.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    const user = await submit(["a/"]);
+    await user.keyboard("{Escape}");
+    await act(async () => finish([{ key: "a/f" }]));
+    expect(existingObjectsMock).not.toHaveBeenCalled();
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+  });
+
   it.each(["empty", "error"])("clears the previous bucket when the next list is %s", async (result) => {
     const user = userEvent.setup();
     const [profile] = useAppStore.getState().connections;
@@ -316,4 +374,28 @@ describe("destination scoping", () => {
     expect(screen.getByTestId("copy-create-folder-button")).toBeDisabled();
     expect(listObjectsMock).toHaveBeenCalledTimes(2);
   });
+});
+
+it("guards the same storage under another saved profile", async () => {
+  const user = userEvent.setup();
+  const [profile] = useAppStore.getState().connections;
+  useAppStore.setState({ connections: [profile, { ...profile, id: "c2" }] });
+  renderModal({ mode: "move" });
+  await screen.findByTestId("copy-tree-row-photos/");
+  await user.selectOptions(screen.getAllByRole("combobox")[0], "c2");
+  const button = screen.getByTestId("copy-confirm-button");
+  await waitFor(() => expect(button).toBeEnabled());
+  await user.click(button);
+  expect(existingObjectsMock).not.toHaveBeenCalled();
+  expect(enqueueMoveMock).not.toHaveBeenCalled();
+});
+
+it("stops the entire batch if two source listings map to the same output", async () => {
+  const user = userEvent.setup();
+  listKeysUnderMock.mockResolvedValue([{ key: "a/f", etag: "v1" }]);
+  renderModal({ keys: ["a/", "a/f"], mode: "move" });
+  await user.click(await screen.findByTestId("copy-tree-row-photos/"));
+  await user.click(screen.getByTestId("copy-confirm-button"));
+  expect(enqueueMoveMock).not.toHaveBeenCalled();
+  expect(existingObjectsMock).not.toHaveBeenCalled();
 });

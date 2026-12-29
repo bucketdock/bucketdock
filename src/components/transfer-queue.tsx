@@ -132,12 +132,13 @@ export default function TransferQueue() {
                   <div className="flex items-center gap-2">
                     <KindIcon kind={t.kind} />
                     <span className="flex-1 truncate" title={t.name}>
-                      {t.name}
+                      {t.kind === "move" && "Move "}{t.name}
                     </span>
                     <StatusIcon status={t.status} />
                     {(t.status === "running" || t.status === "queued") && (
                       <button
                         type="button"
+                        disabled={t.cancelRequested}
                         onClick={() => cancel(t.id)}
                         className="p-0.5 rounded hover:bg-black/8 dark:hover:bg-white/8"
                         aria-label="Cancel"
@@ -146,7 +147,7 @@ export default function TransferQueue() {
                         <X className="w-3.5 h-3.5" />
                       </button>
                     )}
-                    {t.status === "failed" && (
+                    {t.status === "failed" && t.kind !== "move" && t.kind !== "delete" && (
                       <button
                         type="button"
                         onClick={() => retry(t.id)}
@@ -180,7 +181,11 @@ export default function TransferQueue() {
                     </div>
                   )}
                   <div className="mt-1 pl-5 flex items-center gap-2 text-neutral-500">
-                    {showBar ? (
+                    {t.cancelRequested ? (
+                      <span>Cancelling…</span>
+                    ) : t.status === "cancelled" && t.kind === "move" ? (
+                      <span>{t.error ?? "Cancelled. Check both locations for completed changes."}</span>
+                    ) : showBar ? (
                       <>
                         <div className="flex-1 h-1 rounded-full bg-black/8 dark:bg-white/10 overflow-hidden">
                           <div
@@ -191,7 +196,7 @@ export default function TransferQueue() {
                         <span className="tabular-nums shrink-0">{pct}%</span>
                       </>
                     ) : t.status === "failed" ? (
-                      <span className="text-red-500 truncate" title={t.error}>
+                      <span className="text-red-500 break-words" title={t.error}>
                         {t.error ?? "Failed"}
                       </span>
                     ) : (

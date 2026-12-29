@@ -205,7 +205,8 @@ pub fn run() {
       commands_s3::walk_local_files,
       commands_transfers::upload_file_tracked,
       commands_transfers::download_file_tracked,
-      commands_transfers::copy_object_tracked,
+      commands_transfers::transfer_objects_tracked,
+      commands_s3::existing_objects,
       commands_transfers::cancel_transfer,
       commands_transfers::delete_tracked,
     ])

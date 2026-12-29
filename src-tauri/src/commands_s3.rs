@@ -228,6 +228,30 @@ pub async fn list_keys_under(
     client.list_keys_under(&bucket, &prefix).await
 }
 
+/// Check the complete set of proposed outputs before enqueueing any writes.
+/// A failed HEAD is not proof that the key is free.
+#[tauri::command]
+pub async fn existing_objects(
+    connection_id: String,
+    bucket: String,
+    keys: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>> {
+    use futures::stream::{self, StreamExt, TryStreamExt};
+    let conn = state.get_connection(&connection_id).await?;
+    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
+    let client = &client;
+    let bucket = &bucket;
+    stream::iter(keys)
+        .map(|key| async move {
+            client.object_exists(bucket, &key).await.map(|found| (key, found))
+        })
+        .buffer_unordered(8)
+        .try_filter_map(|(key, found)| async move { Ok(found.then_some(key)) })
+        .try_collect()
+        .await
+}
+
 #[tauri::command]
 pub async fn read_object_preview(
     connection_id: String,

@@ -351,22 +351,37 @@ export function downloadFileTracked(
   });
 }
 
-export function copyObjectTracked(
+export interface ObjectTransfer {
+  srcKey: string;
+  dstKey: string;
+  etag?: string | null;
+  sourceFolder?: string;
+}
+
+export function existingObjects(
+  connectionId: string,
+  bucket: string,
+  keys: string[],
+): Promise<string[]> {
+  return call("existing_objects", { connectionId, bucket, keys });
+}
+
+export function transferObjectsTracked(
   srcConnectionId: string,
   srcBucket: string,
-  srcKey: string,
   dstConnectionId: string,
   dstBucket: string,
-  dstKey: string,
+  objects: ObjectTransfer[],
+  moveSource: boolean,
   transferId: string,
 ): Promise<void> {
-  return call("copy_object_tracked", {
+  return call("transfer_objects_tracked", {
     srcConnectionId,
     srcBucket,
-    srcKey,
     dstConnectionId,
     dstBucket,
-    dstKey,
+    objects,
+    moveSource,
     transferId,
   });
 }
