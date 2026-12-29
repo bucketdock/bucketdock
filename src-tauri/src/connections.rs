@@ -55,6 +55,17 @@ pub fn keychain_bundle_account() -> &'static str {
 
 type Secrets = HashMap<String, String>;
 
+// Kept only in the existing Keychain bundle until metadata publication. The
+// on-disk revision is a random identifier, never the secret or a hash of it.
+const PENDING: &str = "bucketdock://pending-change-v1";
+
+#[derive(Serialize, Deserialize)]
+struct PendingChange {
+    id: String,
+    previous_secret: Option<String>,
+    revision: Option<String>,
+}
+
 pub trait Keychain {
     fn read_bundle(&self) -> Result<Secrets>;
     fn write_bundle(&mut self, secrets: &Secrets) -> Result<()>;
@@ -111,7 +122,10 @@ fn load_metadata_from(path: &Path) -> Result<Vec<Connection>> {
     };
     let list: Vec<Connection> = serde_json::from_str(&content)?;
     // A damaged record must never cause legacy cleanup to remove the bundle.
-    if list.iter().any(|conn| conn.id == keychain_bundle_account()) {
+    if list
+        .iter()
+        .any(|conn| conn.id == keychain_bundle_account() || conn.id == PENDING)
+    {
         return Err(Error::Other("Invalid connection identifier.".into()));
     }
     Ok(list)
@@ -132,19 +146,29 @@ impl ConnectionStore {
 }
 
 impl<K: Keychain> ConnectionStore<K> {
+    // Both the app and development builds use this directory. Lock a stable
+    // inode so a second instance cannot recover an in-progress transaction
+    // while the first instance atomically replaces connections.json.
+    fn lock_directory(&self) -> Result<std::fs::File> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| Error::Other("Invalid connection settings path.".into()))?;
+        let dir = std::fs::File::open(parent)?;
+        dir.lock()?;
+        Ok(dir)
+    }
+
     pub fn load(&mut self) -> Result<(Vec<Connection>, Option<&'static str>)> {
+        let _lock = self.lock_directory()?;
         let mut list = load_metadata_from(&self.path)?;
-        if list.is_empty() {
-            return Ok((list, None));
-        }
-        let Ok(previous) = self.keychain.read_bundle() else {
+        let Ok((previous, mut warning)) = self.recover(&list) else {
             return Ok((list, Some(
                 "BucketDock could not read saved secrets. Check Keychain access and reopen the app.",
             )));
         };
         let mut bundle = previous.clone();
         let mut migrated = Vec::new();
-        let mut warning = None;
         for conn in &mut list {
             if let Some(secret) = bundle.get(&conn.id) {
                 conn.secret_access_key.clone_from(secret);
@@ -186,6 +210,54 @@ impl<K: Keychain> ConnectionStore<K> {
         Ok((list, warning))
     }
 
+    // A crash or failed rollback may leave a transition in Keychain. The
+    // atomic rename of connections.json decides which value belongs to the
+    // visible profile, even for an edit that changed only its secret.
+    fn recover(&mut self, list: &[Connection]) -> Result<(Secrets, Option<&'static str>)> {
+        let mut secrets = self.keychain.read_bundle()?;
+        let Some(value) = secrets.remove(PENDING) else {
+            return Ok((secrets, None));
+        };
+        let change: PendingChange = serde_json::from_str(&value)
+            .map_err(|_| Error::Keyring("Invalid credential recovery record.".into()))?;
+        let position = list.iter().position(|conn| conn.id == change.id);
+        let committed = match (change.revision, position) {
+            (Some(revision), Some(index)) => {
+                let rows: Vec<serde_json::Value> =
+                    serde_json::from_slice(&std::fs::read(&self.path)?)?;
+                rows.get(index)
+                    .and_then(|row| row["credential_revision"].as_str())
+                    == Some(revision.as_str())
+            }
+            // Deletion is published when the profile disappears.
+            (None, None) => true,
+            _ => false,
+        };
+        if !committed {
+            match change.previous_secret {
+                Some(secret) => {
+                    secrets.insert(change.id, secret);
+                }
+                None => {
+                    secrets.remove(&change.id);
+                }
+            }
+        }
+        let warning = self.finish_change(&secrets).err().map(|_| {
+            "BucketDock recovered the saved credentials but could not finish Keychain cleanup. \
+             Check Keychain access and reopen the app."
+        });
+        Ok((secrets, warning))
+    }
+
+    fn secrets_for_edit(&mut self, list: &[Connection]) -> Result<Secrets> {
+        let (secrets, warning) = self.recover(list)?;
+        if let Some(message) = warning {
+            return Err(Error::Keyring(message.into()));
+        }
+        Ok(secrets)
+    }
+
     fn verify_bundle(&self, expected: &Secrets) -> Result<()> {
         if self.keychain.read_bundle()? != *expected {
             return Err(Error::Keyring("Could not verify the saved credentials.".into()));
@@ -194,15 +266,29 @@ impl<K: Keychain> ConnectionStore<K> {
     }
 
     fn replace_bundle(&mut self, previous: &Secrets, next: &Secrets) -> Result<()> {
-        self.keychain.write_bundle(next)?;
+        // An error may arrive after Keychain applied the write. Only skip
+        // rollback if a fresh read confirms the original bundle is untouched.
+        if let Err(error) = self.keychain.write_bundle(next) {
+            if self.verify_bundle(previous).is_ok() {
+                return Err(error);
+            }
+            return Err(self.rollback(previous, error));
+        }
         if let Err(error) = self.verify_bundle(next) {
             return Err(self.rollback(previous, error));
         }
         Ok(())
     }
 
+    fn finish_change(&mut self, expected: &Secrets) -> Result<()> {
+        // Cleanup and rollback are complete if readback proves the intended
+        // state, including when the write reported a late error.
+        let _ = self.keychain.write_bundle(expected);
+        self.verify_bundle(expected)
+    }
+
     fn rollback(&mut self, previous: &Secrets, cause: Error) -> Error {
-        if self.keychain.write_bundle(previous).is_err() || self.verify_bundle(previous).is_err() {
+        if self.finish_change(previous).is_err() {
             return Error::Keyring(format!(
                 "Could not restore the previous Keychain secrets. Check your saved connections \
                  before continuing. Original error was {cause}"
@@ -211,10 +297,14 @@ impl<K: Keychain> ConnectionStore<K> {
         cause
     }
 
-    fn cleanup_legacy(&mut self, id: &str) {
-        if self.keychain.delete_legacy(id).is_err() {
-            log::warn!("Could not remove a migrated legacy Keychain entry.");
-        }
+    // A prior migration may have failed. Secure a verified rollback copy
+    // before retiring the legacy credential or editing the profile.
+    fn migrate_legacy(&mut self, previous: &mut Secrets, id: &str, secret: String) -> Result<()> {
+        let mut migrated = previous.clone();
+        migrated.insert(id.into(), secret);
+        self.replace_bundle(previous, &migrated)?;
+        *previous = migrated;
+        Ok(())
     }
 
     pub fn save(&mut self, id: Option<String>, mut input: ConnectionInput) -> Result<Connection> {
@@ -222,6 +312,7 @@ impl<K: Keychain> ConnectionStore<K> {
         if !reuse_secret {
             validate_input(&input)?;
         }
+        let _lock = self.lock_directory()?;
         let mut list = load_metadata_from(&self.path)?;
         let position = match &id {
             Some(id) => Some(
@@ -232,14 +323,23 @@ impl<K: Keychain> ConnectionStore<K> {
             None => None,
         };
         let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let previous = self.keychain.read_bundle()?;
-        let legacy = position.is_some() && !previous.contains_key(&id);
+        let mut previous = self.secrets_for_edit(&list)?;
+        let legacy = if position.is_some() && !previous.contains_key(&id) {
+            self.keychain.read_legacy(&id)?
+        } else {
+            None
+        };
         if reuse_secret {
-            input.secret_access_key = match previous.get(&id) {
-                Some(secret) => secret.clone(),
-                None => self.keychain.read_legacy(&id)?.unwrap_or_default(),
-            };
+            input.secret_access_key = previous
+                .get(&id)
+                .or(legacy.as_ref())
+                .cloned()
+                .unwrap_or_default();
             validate_input(&input)?;
+        }
+        if let Some(secret) = legacy {
+            self.migrate_legacy(&mut previous, &id, secret)?;
+            self.keychain.delete_legacy(&id)?;
         }
 
         let conn = Connection {
@@ -258,37 +358,36 @@ impl<K: Keychain> ConnectionStore<K> {
         }
         let mut next = previous.clone();
         next.insert(conn.id.clone(), conn.secret_access_key.clone());
-        self.commit(&list, &previous, &next)?;
-        if legacy {
-            self.cleanup_legacy(&conn.id);
-        }
+        self.commit(&list, &conn.id, &previous, &next)?;
         Ok(conn)
     }
 
     pub fn delete(&mut self, id: &str) -> Result<()> {
+        let _lock = self.lock_directory()?;
         let mut list = load_metadata_from(&self.path)?;
         if !list.iter().any(|conn| conn.id == id) {
             return Err(Error::NotFound(id.into()));
         }
+        let mut previous = self.secrets_for_edit(&list)?;
         list.retain(|conn| conn.id != id);
-        let mut previous = self.keychain.read_bundle()?;
-        // A failed startup migration may have left the only copy in the
-        // legacy entry. Secure a rollback copy before removing that entry.
         if !previous.contains_key(id) {
             if let Some(secret) = self.keychain.read_legacy(id)? {
-                let mut migrated = previous.clone();
-                migrated.insert(id.into(), secret);
-                self.replace_bundle(&previous, &migrated)?;
-                previous = migrated;
+                self.migrate_legacy(&mut previous, id, secret)?;
             }
         }
         self.keychain.delete_legacy(id)?;
         let mut next = previous.clone();
         next.remove(id);
-        self.commit(&list, &previous, &next)
+        self.commit(&list, id, &previous, &next)
     }
 
-    fn commit(&mut self, list: &[Connection], previous: &Secrets, next: &Secrets) -> Result<()> {
+    fn commit(
+        &mut self,
+        list: &[Connection],
+        id: &str,
+        previous: &Secrets,
+        next: &Secrets,
+    ) -> Result<()> {
         // A private, same-directory file keeps the previous metadata intact
         // until publication. Connection.secret_access_key is skipped by serde.
         let dir = self
@@ -296,12 +395,29 @@ impl<K: Keychain> ConnectionStore<K> {
             .parent()
             .ok_or_else(|| Error::Other("Invalid connection settings path.".into()))?;
         let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(&mut staged, list)?;
+        let changed = next != previous;
+        let mut metadata = serde_json::to_value(list)?;
+        let revision = if changed {
+            list.iter().position(|conn| conn.id == id).map(|index| {
+                let token = uuid::Uuid::new_v4().to_string();
+                metadata[index]["credential_revision"] = token.clone().into();
+                token
+            })
+        } else {
+            None
+        };
+        serde_json::to_writer_pretty(&mut staged, &metadata)?;
         staged.as_file().sync_all()?;
 
-        let changed = next != previous;
         if changed {
-            self.replace_bundle(previous, next)?;
+            let change = PendingChange {
+                id: id.into(),
+                previous_secret: previous.get(id).cloned(),
+                revision,
+            };
+            let mut pending = next.clone();
+            pending.insert(PENDING.into(), serde_json::to_string(&change)?);
+            self.replace_bundle(previous, &pending)?;
         }
         if let Err(e) = staged.persist(&self.path) {
             let error = Error::Io(e.error);
@@ -310,6 +426,11 @@ impl<K: Keychain> ConnectionStore<K> {
             } else {
                 error
             });
+        }
+        // The metadata is already live. An unsuccessful cleanup is retried
+        // from the record on the next launch or edit, never rolled back here.
+        if changed && self.finish_change(next).is_err() {
+            log::warn!("Keychain cleanup pending after saving connection settings.");
         }
         Ok(())
     }
@@ -481,6 +602,8 @@ mod tests {
         legacy: Secrets,
         writes: usize,
         fail_write: Option<usize>,
+        error_after_write: Option<usize>,
+        interrupt_after_write: Option<usize>,
         lost_write: Option<usize>,
         fail_read_after: Option<usize>,
         fail_cleanup: bool,
@@ -508,6 +631,12 @@ mod tests {
             if self.lost_write != Some(self.writes) {
                 self.bundle = secrets.clone();
             }
+            if self.error_after_write == Some(self.writes) {
+                return Err(Error::Keyring("late write error".into()));
+            }
+            if self.interrupt_after_write == Some(self.writes) {
+                panic!("interrupted after Keychain commit");
+            }
             Ok(())
         }
 
@@ -529,6 +658,16 @@ mod tests {
             path: dir.path().join("connections.json"),
             keychain: FakeKeychain::default(),
         }
+    }
+
+    #[test]
+    fn another_instance_cannot_recover_during_an_active_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = store(&dir).lock_directory().unwrap();
+        let other = std::fs::File::open(dir.path()).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(lock);
+        other.try_lock().unwrap();
     }
 
     #[test]
@@ -557,10 +696,90 @@ mod tests {
         assert_eq!(reloaded[0].bucket_filter.as_deref(), Some("a,b"));
         assert_eq!(reloaded[0].secret_access_key, "must-not-be-serialized");
         assert_eq!(
-            store.keychain.writes, 1,
+            store.keychain.writes, 2,
             "blank edit should reuse the secret"
         );
         store.delete(&conn.id).unwrap();
+        assert!(store.load().unwrap().0.is_empty());
+        assert!(store.keychain.bundle.is_empty());
+    }
+
+    #[test]
+    fn existing_metadata_without_revisions_loads_and_rotates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let conn = store.save(None, input("aws")).unwrap();
+        let legacy = serde_json::to_string(&[&conn]).unwrap();
+        assert!(!legacy.contains("credential_revision"));
+        std::fs::write(&store.path, legacy).unwrap();
+        assert_eq!(store.load().unwrap().0[0].secret_access_key, "secret");
+
+        let mut draft = input("aws");
+        draft.secret_access_key = "replacement".into();
+        store.save(Some(conn.id.clone()), draft).unwrap();
+        assert_eq!(store.keychain.bundle.len(), 1);
+        assert_eq!(store.keychain.bundle[&conn.id], "replacement");
+        let file = std::fs::read_to_string(&store.path).unwrap();
+        assert!(!file.contains("replacement") && !file.contains("secret"));
+    }
+
+    #[test]
+    fn error_after_applying_write_restores_the_original_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let conn = store.save(None, input("aws")).unwrap();
+        let mut draft = input("aws");
+        draft.access_key_id = "different".into();
+        draft.secret_access_key = "replacement".into();
+        store.keychain.error_after_write = Some(store.keychain.writes + 1);
+        let error = store.save(Some(conn.id), draft).unwrap_err();
+        assert!(error.to_string().contains("late write error"));
+        assert!(!store.keychain.bundle.contains_key(PENDING));
+        let (list, warning) = store.load().unwrap();
+        assert!(warning.is_none());
+        assert_eq!(list[0].access_key_id, conn.access_key_id);
+        assert_eq!(list[0].secret_access_key, "secret");
+    }
+
+    #[test]
+    fn interrupted_secret_only_edit_recovers_the_original_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let conn = store.save(None, input("aws")).unwrap();
+        let mut draft = input("aws");
+        draft.secret_access_key = "replacement".into();
+        store.keychain.interrupt_after_write = Some(store.keychain.writes + 1);
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.save(Some(conn.id.clone()), draft).unwrap();
+        }));
+        assert!(interrupted.is_err());
+        assert!(store.keychain.bundle.contains_key(PENDING));
+        let (list, warning) = store.load().unwrap();
+        assert!(warning.is_none());
+        assert_eq!(list[0].secret_access_key, "secret");
+        assert_eq!(store.keychain.bundle.len(), 1);
+        assert_eq!(store.keychain.bundle[&conn.id], "secret");
+    }
+
+    #[test]
+    fn failed_cleanup_retries_without_undoing_published_rotation_or_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let conn = store.save(None, input("aws")).unwrap();
+        let mut draft = input("aws");
+        draft.secret_access_key = "replacement".into();
+        store.keychain.fail_write = Some(store.keychain.writes + 2);
+        store.save(Some(conn.id.clone()), draft).unwrap();
+        assert!(store.keychain.bundle.contains_key(PENDING));
+        store.keychain.fail_next_write();
+        let (list, warning) = store.load().unwrap();
+        assert!(warning.is_some());
+        assert_eq!(list[0].secret_access_key, "replacement");
+        assert!(store.load().unwrap().1.is_none());
+        assert!(!store.keychain.bundle.contains_key(PENDING));
+        store.keychain.fail_write = Some(store.keychain.writes + 2);
+        store.delete(&conn.id).unwrap();
+        assert!(store.keychain.bundle.contains_key(PENDING));
         assert!(store.load().unwrap().0.is_empty());
         assert!(store.keychain.bundle.is_empty());
     }
@@ -574,7 +793,7 @@ mod tests {
         draft.endpoint = None;
         draft.secret_access_key = "replacement".into();
         assert!(store.save(Some(conn.id), draft).is_err());
-        assert_eq!(store.keychain.writes, 1);
+        assert_eq!(store.keychain.writes, 2);
         assert_eq!(store.load().unwrap().0[0].secret_access_key, "secret");
     }
 
@@ -632,6 +851,8 @@ mod tests {
         let err = store.delete(&conn.id).unwrap_err();
         assert!(err.to_string().contains("restore the previous Keychain"));
         assert_eq!(load_metadata_from(&store.path).unwrap()[0].id, conn.id);
+        assert_eq!(store.load().unwrap().0[0].secret_access_key, "secret");
+        assert!(!store.keychain.bundle.contains_key(PENDING));
     }
 
     #[test]
@@ -691,13 +912,13 @@ mod tests {
         let before = Secrets::from([("id".into(), "original".into())]);
         let after = Secrets::from([("id".into(), "new".into())]);
         store.keychain.bundle = before.clone();
-        let err = store.commit(&[], &before, &after).unwrap_err();
+        let err = store.commit(&[], "id", &before, &after).unwrap_err();
         assert!(matches!(err, Error::Io(_)));
         assert_eq!(store.keychain.bundle, before);
         assert_eq!(store.keychain.writes, 2);
 
         store.keychain.fail_write = Some(store.keychain.writes + 2);
-        let err = store.commit(&[], &before, &after).unwrap_err();
+        let err = store.commit(&[], "id", &before, &after).unwrap_err();
         assert!(err.to_string().contains("restore the previous Keychain"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -724,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn blank_edit_only_cleans_up_legacy_secret_after_successful_save() {
+    fn blank_edit_only_cleans_up_legacy_secret_after_verified_migration() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = store(&dir);
         let conn = store.save(None, input("aws")).unwrap();
@@ -737,6 +958,23 @@ mod tests {
         store.save(Some(conn.id.clone()), draft).unwrap();
         assert_eq!(store.keychain.bundle[&conn.id], "secret");
         assert!(store.keychain.legacy.is_empty());
+    }
+
+    #[test]
+    fn failed_legacy_cleanup_during_edit_surfaces_before_publishing_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let conn = store.save(None, input("aws")).unwrap();
+        store.keychain.legacy = std::mem::take(&mut store.keychain.bundle);
+        store.keychain.fail_cleanup = true;
+        let mut draft = input("aws");
+        draft.name = "replacement".into();
+        draft.secret_access_key = "replacement".into();
+        let err = store.save(Some(conn.id), draft).unwrap_err();
+        assert!(err.to_string().contains("cleanup failed"));
+        let (list, _) = store.load().unwrap();
+        assert_eq!(list[0].name, conn.name);
+        assert_eq!(list[0].secret_access_key, "secret");
     }
 
     #[test]
