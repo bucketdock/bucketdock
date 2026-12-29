@@ -17,35 +17,18 @@ beforeEach(() => {
 });
 
 describe("delete / mutate commands target the correct backend", () => {
-  it("deleteObject sends connectionId/bucket/key — never another bucket", async () => {
-    invokeMock.mockResolvedValueOnce(undefined);
-    await tauri.deleteObject("conn-1", "buck", "path/to/file.txt");
+  it("only sends the reviewed keys and their ETags to the tracked delete command", async () => {
+    const objects = [
+      { key: "photos/", etag: "marker" },
+      { key: "photos/a.jpg", etag: "image" },
+    ];
+    await tauri.deleteTracked("conn-1", "buck", objects, "tx-1");
     expect(invokeMock).toHaveBeenCalledTimes(1);
-    expect(invokeMock).toHaveBeenCalledWith("delete_object", {
+    expect(invokeMock).toHaveBeenCalledWith("delete_tracked", {
       connectionId: "conn-1",
       bucket: "buck",
-      key: "path/to/file.txt",
-    });
-  });
-
-  it("deleteObjects forwards the exact key list (no truncation, no merging)", async () => {
-    const keys = ["a", "b/c.txt", "d/e/f.bin"];
-    await tauri.deleteObjects("conn-1", "buck", keys);
-    expect(invokeMock).toHaveBeenCalledWith("delete_objects", {
-      connectionId: "conn-1",
-      bucket: "buck",
-      keys,
-    });
-    // The wrapper must not mutate the caller's array.
-    expect(keys).toEqual(["a", "b/c.txt", "d/e/f.bin"]);
-  });
-
-  it("deletePrefix is a separate command from deleteObject", async () => {
-    await tauri.deletePrefix("conn-1", "buck", "subdir/");
-    expect(invokeMock).toHaveBeenCalledWith("delete_prefix", {
-      connectionId: "conn-1",
-      bucket: "buck",
-      prefix: "subdir/",
+      objects,
+      transferId: "tx-1",
     });
   });
 
@@ -59,12 +42,13 @@ describe("delete / mutate commands target the correct backend", () => {
   });
 
   it("renameObject and renamePrefix don't get swapped", async () => {
-    await tauri.renameObject("c", "b", "old.txt", "new.txt");
+    await tauri.renameObject("c", "b", "old.txt", "new.txt", "v1");
     expect(invokeMock).toHaveBeenLastCalledWith("rename_object", {
       connectionId: "c",
       bucket: "b",
       oldKey: "old.txt",
       newKey: "new.txt",
+      expectedEtag: "v1",
     });
     await tauri.renamePrefix("c", "b", "old/", "new/");
     expect(invokeMock).toHaveBeenLastCalledWith("rename_prefix", {

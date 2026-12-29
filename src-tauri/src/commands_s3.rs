@@ -79,30 +79,6 @@ pub async fn download_file(
 }
 
 #[tauri::command]
-pub async fn delete_object(
-    connection_id: String,
-    bucket: String,
-    key: String,
-    state: State<'_, AppState>,
-) -> Result<()> {
-    let conn = state.get_connection(&connection_id).await?;
-    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.delete_object(&bucket, &key).await
-}
-
-#[tauri::command]
-pub async fn delete_objects(
-    connection_id: String,
-    bucket: String,
-    keys: Vec<String>,
-    state: State<'_, AppState>,
-) -> Result<()> {
-    let conn = state.get_connection(&connection_id).await?;
-    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.delete_objects(&bucket, keys).await
-}
-
-#[tauri::command]
 pub async fn create_folder(
     connection_id: String,
     bucket: String,
@@ -120,11 +96,12 @@ pub async fn rename_object(
     bucket: String,
     old_key: String,
     new_key: String,
+    expected_etag: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<()> {
     let conn = state.get_connection(&connection_id).await?;
     let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.rename_object(&bucket, &old_key, &new_key).await
+    client.rename_object(&bucket, &old_key, &new_key, expected_etag).await
 }
 
 #[tauri::command]
@@ -164,18 +141,6 @@ pub async fn download_folder(
     let conn = state.get_connection(&connection_id).await?;
     let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
     client.download_folder(&bucket, &prefix, &local_dir).await
-}
-
-#[tauri::command]
-pub async fn delete_prefix(
-    connection_id: String,
-    bucket: String,
-    prefix: String,
-    state: State<'_, AppState>,
-) -> Result<u64> {
-    let conn = state.get_connection(&connection_id).await?;
-    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.delete_prefix(&bucket, &prefix).await
 }
 
 #[tauri::command]

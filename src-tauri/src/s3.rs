@@ -3,6 +3,9 @@ use time::OffsetDateTime;
 
 use crate::error::{Error, Result};
 
+mod deletion;
+pub use deletion::ReviewedObject;
+
 mod relocation;
 pub use relocation::{MoveSummary, ObjectTransfer, TransferMode};
 
@@ -73,6 +76,10 @@ impl From<&crate::connections::Connection> for ConnectionLike {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObjectMetadata {
+    // Internal only. Include a provider version in the cleanup recheck even
+    // when an edit leaves the content ETag and timestamp unchanged.
+    #[serde(skip)]
+    pub version_id: Option<String>,
     #[serde(skip)]
     pub expires: Option<String>,
     #[serde(skip)]
@@ -348,58 +355,6 @@ impl S3Client {
     }
 
     // -----------------------------------------------------------------------
-    // Delete operations
-    // -----------------------------------------------------------------------
-
-    pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {
-        self.client
-            .delete_object()
-            .bucket(bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(fmt_sdk_err)?;
-        Ok(())
-    }
-
-    pub async fn delete_objects(&self, bucket: &str, keys: Vec<String>) -> Result<()> {
-        use aws_sdk_s3::types::{Delete, ObjectIdentifier};
-
-        for chunk in keys.chunks(1000) {
-            let objects: Vec<ObjectIdentifier> = chunk
-                .iter()
-                .map(|k| {
-                    ObjectIdentifier::builder()
-                        .key(k)
-                        .build()
-                        .map_err(fmt_sdk_err)
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            let delete = Delete::builder()
-                .set_objects(Some(objects))
-                .build()
-                .map_err(fmt_sdk_err)?;
-
-            let response = self.client
-                .delete_objects()
-                .bucket(bucket)
-                .delete(delete)
-                .send()
-                .await
-                .map_err(fmt_sdk_err)?;
-            if let Some(first) = response.errors().first() {
-                return Err(Error::S3(format!(
-                    "Failed to delete {} object(s), including {} ({})",
-                    response.errors().len(), first.key().unwrap_or("unknown"), first.code().unwrap_or("unknown")
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
-    // -----------------------------------------------------------------------
     // Folder / rename
     // -----------------------------------------------------------------------
 
@@ -545,16 +500,6 @@ impl S3Client {
         Ok((file_count, total_bytes))
     }
 
-    pub async fn delete_prefix(&self, bucket: &str, prefix: &str) -> Result<u64> {
-        let objects = self.list_all_keys(bucket, prefix).await?;
-        let count = objects.len() as u64;
-        let keys: Vec<String> = objects.into_iter().map(|o| o.key).collect();
-        if !keys.is_empty() {
-            self.delete_objects(bucket, keys).await?;
-        }
-        Ok(count)
-    }
-
     // -----------------------------------------------------------------------
     // Presigned URLs
     // -----------------------------------------------------------------------
@@ -594,7 +539,13 @@ impl S3Client {
             .await
             .map_err(fmt_sdk_err)?;
 
+        if resp.missing_meta().unwrap_or(0) > 0 {
+            return Err(Error::S3(format!(
+                "Storage omitted metadata for {key}. Cannot verify the full object."
+            )));
+        }
         Ok(ObjectMetadata {
+            version_id: resp.version_id().map(str::to_owned),
             expires: resp.expires_string().map(str::to_owned),
             redirect: resp.website_redirect_location().map(str::to_owned),
             content_type: resp.content_type().map(|s| s.to_string()),

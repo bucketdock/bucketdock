@@ -28,6 +28,7 @@ import { format, formatDistanceToNow, isThisYear } from "date-fns";
 
 import {
   listObjects,
+  getObjectMetadata,
   createFolder,
   renameObject,
   renamePrefix,
@@ -36,6 +37,7 @@ import {
   listKeysUnder,
   walkLocalFiles,
   type ObjectInfo,
+  type ReviewedObject,
   type ListPage,
 } from "@/lib/tauri";
 import { useAppStore } from "@/store/app-store";
@@ -222,8 +224,8 @@ interface ListingState {
 }
 
 type ModalState =
-  | { type: "delete"; selected: Pick<ObjectInfo, "key" | "size">[] }
-  | { type: "rename"; key: string; isFolder: boolean }
+  | { type: "delete"; selected: Pick<ObjectInfo, "key" | "size" | "etag">[] }
+  | { type: "rename"; key: string; isFolder: boolean; etag: string | null }
   | { type: "newFolder" }
   | { type: "copyTo"; keys: string[]; mode: "copy" | "move" }
   | null;
@@ -305,7 +307,8 @@ export default function ObjectBrowser() {
   const {
     connections,
     selectedConnectionId: connId,
-    selectedBucket: bucket,
+    selectedBucket,
+    buckets,
     prefix,
     setPrefix,
     navigateInto,
@@ -317,9 +320,15 @@ export default function ObjectBrowser() {
   } = useAppStore();
 
   const connection = connections.find((c) => c.id === connId);
+  // Persisted navigation is only a hint. Let the bucket pane authenticate
+  // and validate it before exposing objects or accepting file drops.
+  const bucket = connId && buckets[connId]?.some((b) => b.name === selectedBucket)
+    ? selectedBucket
+    : null;
   const isCurrentLocation = React.useCallback(() => {
     const current = useAppStore.getState();
-    return !!connection && current.connections.includes(connection) &&
+    return !!connection && !!bucket && current.connections.includes(connection) &&
+      current.buckets[connection.id]?.some((b) => b.name === bucket) &&
       current.selectedConnectionId === connId &&
       current.selectedBucket === bucket && current.prefix === prefix;
   }, [connection, connId, bucket, prefix]);
@@ -330,7 +339,9 @@ export default function ObjectBrowser() {
     loading: false,
     error: null,
   });
-  const [selection, setSelection] = React.useState<Set<string>>(new Set());
+  // A file checked before a background refresh must not select its replacement.
+  const [selection, setSelection] = React.useState<Map<string, string | null>>(new Map());
+  const selectedKeys = [...selection.keys()];
   const [lastSelected, setLastSelected] = React.useState<string | null>(null);
   const [contextMenu, setContextMenu] = React.useState<ContextMenuInfo | null>(
     null,
@@ -454,7 +465,7 @@ export default function ObjectBrowser() {
     setExpanded({});
     setFolderSizes({});
     setListing({ folders: [], files: [], loading: !!connId && !!bucket, error: null });
-    setSelection(new Set());
+    setSelection(new Map());
     setContentTypes({});
   }
 
@@ -570,8 +581,12 @@ export default function ObjectBrowser() {
       }).catch((err) => {
         if (token !== fetchTokenRef.current || !isCurrentLocation()) return;
         const msg = err instanceof Error ? err.message : String(err);
-        setListing((s) => ({ ...s, loading: false, error: msg }));
-        toast.error(`Failed to list objects: ${msg}`);
+        setListing({ folders: [], files: [], loading: false, error: msg });
+        setExpanded({});
+        setFolderSizes({});
+        setContentTypes({});
+        setContextMenu(null);
+        setLastSelected(null);
       });
     },
     [connId, bucket, prefix, isCurrentLocation],
@@ -581,7 +596,7 @@ export default function ObjectBrowser() {
   const hardRefresh = React.useCallback(() => {
     if (!isCurrentLocation()) return;
     setListing((s) => ({ ...s, loading: true, error: null }));
-    setSelection(new Set());
+    setSelection(new Map());
     setLastSelected(null);
     setContextMenu(null);
     setContentTypes({});
@@ -594,12 +609,13 @@ export default function ObjectBrowser() {
     // A changed descendant invalidates its cached branch, including nested
     // expansions and outstanding size requests. Keep unrelated branches.
     if (changedKeys.length) {
-      const branches = new Set(changedKeys.map((key) => {
+      const branch = (key: string) => {
         const slash = key.indexOf("/", prefix.length);
         return slash === -1 ? key : key.slice(0, slash + 1);
-      }));
-      const keep = ([key]: [string, unknown]) =>
-        !branches.has(key.slice(0, key.indexOf("/", prefix.length) + 1));
+      };
+      const branches = new Set(changedKeys.map(branch));
+      const keep = ([key]: [string, unknown]) => !branches.has(branch(key));
+      setSelection((prev) => new Map([...prev].filter(keep)));
       setExpanded((prev) => Object.fromEntries(Object.entries(prev).filter(keep)));
       setFolderSizes((prev) => Object.fromEntries(Object.entries(prev).filter(keep)));
       setContextMenu(null);
@@ -646,7 +662,7 @@ export default function ObjectBrowser() {
           }
         } else if (t.kind === "delete" && params.connectionId === c && params.bucket === b) {
           // A cancelled or failed batch can still have deleted earlier keys.
-          for (const key of params.deleteKeys ?? []) {
+          for (const { key } of params.deleteObjects ?? []) {
             if (key.startsWith(p)) changedKeys.push(key);
           }
         } else if (t.status === "done") {
@@ -746,18 +762,29 @@ export default function ObjectBrowser() {
     };
   }, [expanded, listing, prefix, search, sortKey, sortDir]);
 
-  // A collapsed or refreshed branch must never leave invisible targets
-  // attached to the selection, even if it is later opened again.
-  if (!locationChanged && [...selection].some((key) => !visibleSizes.has(key))) {
-    setSelection(new Set([...selection].filter((key) => visibleSizes.has(key))));
+  // Drop hidden and replaced rows permanently, even if they later reappear.
+  const retained = [...selection].filter(([key, etag]) =>
+    visibleSizes.has(key) && etag === (visibleEtags.get(key) ?? null),
+  );
+  if (!locationChanged && retained.length !== selection.size) {
+    setSelection(new Map(retained));
+    setLastSelected(null);
+  }
+
+  function selectAll(checked: boolean) {
+    setSelection(new Map(checked ? allKeys.map((key) => [key, visibleEtags.get(key) ?? null]) : []));
     setLastSelected(null);
   }
 
   function reviewDelete(keys: string[]) {
-    if (!isCurrentLocation() || !keys.length || keys.some((key) => !visibleSizes.has(key))) return;
+    if (!isCurrentLocation() || !keys.length || keys.some((key) =>
+      !visibleSizes.has(key) || !key.startsWith(prefix) || (filtering && key.endsWith("/"))
+    )) return;
     setModal({
       type: "delete",
-      selected: keys.map((key) => ({ key, size: visibleSizes.get(key)! })),
+      selected: keys.map((key) => ({
+        key, size: visibleSizes.get(key)!, etag: visibleEtags.get(key) ?? null,
+      })),
     });
   }
 
@@ -836,9 +863,9 @@ export default function ObjectBrowser() {
       if (fromIdx !== -1 && toIdx !== -1) {
         const [lo, hi] = fromIdx < toIdx ? [fromIdx, toIdx] : [toIdx, fromIdx];
         setSelection((s) => {
-          let next = new Set(s);
+          const next = new Map(s);
           for (const rangeKey of rangeKeys.slice(lo, hi + 1)) {
-            next = addSelectionWithHierarchy(next, rangeKey);
+            addSelectionWithHierarchy(next, rangeKey);
           }
           return next;
         });
@@ -847,12 +874,10 @@ export default function ObjectBrowser() {
       }
     }
     setSelection((s) => {
-      if (s.has(key)) {
-        const next = new Set(s);
-        next.delete(key);
-        return next;
-      }
-      return addSelectionWithHierarchy(s, key);
+      const next = new Map(s);
+      if (s.has(key)) next.delete(key);
+      else addSelectionWithHierarchy(next, key);
+      return next;
     });
     setLastSelected(key);
   };
@@ -862,37 +887,16 @@ export default function ObjectBrowser() {
   // as folders so subfolders get the same behavior as top-level folders.
   const isFolderKey = React.useCallback((key: string) => key.endsWith("/"), []);
 
-  const isDescendantKey = React.useCallback(
-    (candidate: string, ancestor: string) =>
-      candidate !== ancestor && candidate.startsWith(ancestor),
-    [],
-  );
-
-  const addSelectionWithHierarchy = React.useCallback(
-    (base: Set<string>, key: string): Set<string> => {
-      const next = new Set(base);
-
-      // If a child is selected, its selected folder ancestors must clear.
-      for (const selected of [...next]) {
-        if (isFolderKey(selected) && isDescendantKey(key, selected)) {
-          next.delete(selected);
-        }
+  function addSelectionWithHierarchy(next: Map<string, string | null>, key: string) {
+    // A folder and its descendants cannot both be operation targets.
+    for (const selected of next.keys()) {
+      if ((isFolderKey(selected) && key.startsWith(selected)) ||
+          (isFolderKey(key) && selected.startsWith(key))) {
+        next.delete(selected);
       }
-
-      // If a folder is selected, its selected descendants must clear.
-      if (isFolderKey(key)) {
-        for (const selected of [...next]) {
-          if (isDescendantKey(selected, key)) {
-            next.delete(selected);
-          }
-        }
-      }
-
-      next.add(key);
-      return next;
-    },
-    [isDescendantKey, isFolderKey],
-  );
+    }
+    next.set(key, visibleEtags.get(key) ?? null);
+  }
 
   const openRowContextMenu = React.useCallback(
     (
@@ -902,7 +906,7 @@ export default function ObjectBrowser() {
       opts?: { toggleIfSame?: boolean },
     ) => {
       // Row context menu acts on one row, so clear checkbox multi-selection.
-      setSelection(new Set());
+      setSelection(new Map());
       setLastSelected(null);
       setContextMenu((current) => {
         if (
@@ -929,14 +933,13 @@ export default function ObjectBrowser() {
     if (e.key === "Delete" || (e.key === "Backspace" && selection.size > 0)) {
       e.preventDefault();
       if (selection.size > 0)
-        reviewDelete([...selection]);
+        reviewDelete(selectedKeys);
     } else if (e.key === "Enter" && selection.size === 1) {
-      const key = [...selection][0];
+      const key = selectedKeys[0];
       if (isFolderKey(key)) navigateInto(key.slice(prefix.length));
     } else if ((e.metaKey || e.ctrlKey) && e.key === "a") {
       e.preventDefault();
-      setSelection(new Set(allKeys));
-      setLastSelected(null);
+      selectAll(true);
     } else if ((e.metaKey || e.ctrlKey) && e.key === "[") {
       // macOS Finder: ⌘[ goes back in history.
       e.preventDefault();
@@ -947,7 +950,6 @@ export default function ObjectBrowser() {
       if (forward.length > 0) goForward();
     } else if ((e.metaKey || e.ctrlKey) && e.key === "i") {
       e.preventDefault();
-      const selectedKeys = [...selection];
       if (selectedKeys.length === 1 && !isFolderKey(selectedKeys[0])) {
         setInfoKey(selectedKeys[0]);
       }
@@ -1050,7 +1052,7 @@ export default function ObjectBrowser() {
       },
       getInfo: () => {
         if (selection.size === 1) {
-          const k = [...selection][0];
+          const k = selectedKeys[0];
           if (!k.endsWith("/")) setInfoKey(k);
         }
       },
@@ -1184,32 +1186,53 @@ export default function ObjectBrowser() {
     }
   };
 
-  const handleDeleteConfirm = (keys: string[]) => {
-    if (!connId || !bucket || !keys.length || !isCurrentLocation()) return;
+  const handleDeleteConfirm = (objects: ReviewedObject[]) => {
+    if (!connId || !bucket || !objects.length || !isCurrentLocation()) return;
     setModal(null);
     useTransfersStore.getState().enqueueDelete({
       connectionId: connId,
       bucket,
-      keys,
-      name: keys.length === 1 ? fileBasename(keys[0]) : `Delete ${keys.length} objects`,
+      objects,
+      name: objects.length === 1 ? fileBasename(objects[0].key) : `Delete ${objects.length} objects`,
       subtitle: `${bucket}/${prefix}`,
     });
-    setSelection(new Set());
+    setSelection(new Map());
     setLastSelected(null);
   };
+
+  // If listing metadata is incomplete, obtain the source identity while the
+  // dialog is open. A closed or replaced dialog must not receive the result.
+  const checkingRename = modal?.type === "rename" && !modal.isFolder &&
+    (!modal.etag?.trim() || modal.etag.trim() === "*");
+  React.useEffect(() => {
+    if (!checkingRename || modal?.type !== "rename" || !connId || !bucket) return;
+    let active = true;
+    getObjectMetadata(connId, bucket, modal.key)
+      .then(({ etag }) => {
+        if (!active || !isCurrentLocation()) return;
+        if (!etag?.trim() || etag.trim() === "*") throw new Error("Missing ETag");
+        setModal((current) => current === modal ? { ...modal, etag } : current);
+      })
+      .catch(() => {
+        if (!active || !isCurrentLocation()) return;
+        setModal((current) => current === modal ? null : current);
+        toast.error("Could not verify the file. Refresh the listing before renaming it.");
+      });
+    return () => { active = false; };
+  }, [modal, checkingRename, connId, bucket, isCurrentLocation]);
 
   const destination = modal?.type === "rename" ? renameTarget(modal.key, renameValue) : "";
   const handleRename = async () => {
     if (!connId || !bucket || !isCurrentLocation() || modal?.type !== "rename") return;
     const { key, isFolder } = modal;
-    if (!destination || destination === key) return;
+    if (checkingRename || !destination || destination === key) return;
     setModal(null);
     const toastId = toast.loading(isFolder ? "Renaming folder…" : "Renaming…");
     try {
       if (isFolder) {
         await renamePrefix(connId, bucket, key, destination);
       } else {
-        await renameObject(connId, bucket, key, destination);
+        await renameObject(connId, bucket, key, destination, modal.etag);
       }
       toast.dismiss(toastId);
       toast.success("Renamed");
@@ -1275,6 +1298,19 @@ export default function ObjectBrowser() {
         icon: <ExternalLink className="w-3.5 h-3.5" />,
         onClick: () => navigateInto(key.slice(prefix.length)),
       });
+      // While filtering, a folder can be visible solely to show a matching
+      // descendant. Its context menu must respect the same scope as Select all.
+      if (filtering) {
+        items.push({
+          label: "Clear filter",
+          onClick: () => {
+            setSearch("");
+            setSelection(new Map());
+            setLastSelected(null);
+          },
+        });
+        return items;
+      }
       items.push({
         label: "Folder Size",
         icon: <Info className="w-3.5 h-3.5" />,
@@ -1317,7 +1353,7 @@ export default function ObjectBrowser() {
       icon: <Pencil className="w-3.5 h-3.5" />,
       onClick: () => {
         setRenameValue(fileBasename(key));
-        setModal({ type: "rename", key, isFolder });
+        setModal({ type: "rename", key, isFolder, etag: visibleEtags.get(key) ?? null });
       },
     });
 
@@ -1346,7 +1382,7 @@ export default function ObjectBrowser() {
 
   // ── Header download handler ────────────────────────────────────────────────
 
-  const handleHeaderDownload = () => void handleDownload([...selection]);
+  const handleHeaderDownload = () => void handleDownload(selectedKeys);
 
   // ── Early returns for empty states ─────────────────────────────────────────
 
@@ -1373,7 +1409,7 @@ export default function ObjectBrowser() {
       ? bucket
       : breadcrumbSegments[breadcrumbSegments.length - 1];
   const hasSelection = selection.size > 0;
-  const selectedFolderKeys = [...selection].filter((k) => isFolderKey(k));
+  const selectedFolderKeys = selectedKeys.filter((k) => isFolderKey(k));
   const hasSelectedFolders = selectedFolderKeys.length > 0;
   const bulkSelectedCount = allKeys.reduce(
     (count, key) => count + (selection.has(key) ? 1 : 0),
@@ -1384,7 +1420,7 @@ export default function ObjectBrowser() {
   const someChecked =
     bulkSelectedCount > 0 && bulkSelectedCount < allKeys.length;
   const singleSelectedIsFile =
-    selection.size === 1 && !isFolderKey([...selection][0]);
+    selection.size === 1 && !isFolderKey(selectedKeys[0]);
   const canBack = back.length > 0;
   const canForward = forward.length > 0;
 
@@ -1716,7 +1752,7 @@ export default function ObjectBrowser() {
   // controls drop order: lower = collapses first. The Filter input, the
   // primary Upload action, the selection-count badge and Refresh live
   // outside the OverflowToolbar entirely so they always stay visible.
-  const singleSelectedKey = selection.size === 1 ? [...selection][0] : null;
+  const singleSelectedKey = selection.size === 1 ? selectedKeys[0] : null;
   const toolbarItems: OverflowItem[] = [];
   if (hasSelection && selection.size === 1 && singleSelectedIsFile) {
     toolbarItems.push({
@@ -1726,7 +1762,7 @@ export default function ObjectBrowser() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => setPreviewKey([...selection][0])}
+          onClick={() => setPreviewKey(selectedKeys[0])}
         >
           <Eye className="w-3.5 h-3.5" />
           Preview
@@ -1786,7 +1822,7 @@ export default function ObjectBrowser() {
           variant="ghost"
           size="sm"
           onClick={() =>
-            setModal({ type: "copyTo", keys: [...selection], mode: "copy" })
+            setModal({ type: "copyTo", keys: selectedKeys, mode: "copy" })
           }
           title="Copy to another bucket"
         >
@@ -1800,7 +1836,7 @@ export default function ObjectBrowser() {
       alwaysVisible: true,
       disabled: !hasSelection,
       onClick: () =>
-        setModal({ type: "copyTo", keys: [...selection], mode: "copy" }),
+        setModal({ type: "copyTo", keys: selectedKeys, mode: "copy" }),
     },
   });
   toolbarItems.push({
@@ -1812,7 +1848,7 @@ export default function ObjectBrowser() {
           variant="ghost"
           size="sm"
           onClick={() =>
-            setModal({ type: "copyTo", keys: [...selection], mode: "move" })
+            setModal({ type: "copyTo", keys: selectedKeys, mode: "move" })
           }
           title="Move to another bucket or folder"
         >
@@ -1826,7 +1862,7 @@ export default function ObjectBrowser() {
       alwaysVisible: true,
       disabled: !hasSelection,
       onClick: () =>
-        setModal({ type: "copyTo", keys: [...selection], mode: "move" }),
+        setModal({ type: "copyTo", keys: selectedKeys, mode: "move" }),
     },
   });
   if (hasSelection && selection.size === 1 && singleSelectedIsFile) {
@@ -1837,7 +1873,7 @@ export default function ObjectBrowser() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => setInfoKey([...selection][0])}
+          onClick={() => setInfoKey(selectedKeys[0])}
           title="Get info"
         >
           <Info className="w-3.5 h-3.5" />
@@ -1857,7 +1893,7 @@ export default function ObjectBrowser() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => setEditHeadersKey([...selection][0])}
+          onClick={() => setEditHeadersKey(selectedKeys[0])}
           title="Edit headers and user metadata"
         >
           <Tag className="w-3.5 h-3.5" />
@@ -1911,7 +1947,7 @@ export default function ObjectBrowser() {
       alwaysVisible: true,
       danger: true,
       disabled: !hasSelection,
-      onClick: () => reviewDelete([...selection]),
+      onClick: () => reviewDelete(selectedKeys),
     },
   });
 
@@ -1998,7 +2034,7 @@ export default function ObjectBrowser() {
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value);
-                setSelection(new Set());
+                setSelection(new Map());
                 setLastSelected(null);
                 setContextMenu(null);
               }}
@@ -2117,6 +2153,14 @@ export default function ObjectBrowser() {
               ))}
             </tbody>
           </table>
+        ) : listing.error !== null ? (
+          <div className="flex h-full items-center justify-center">
+            <EmptyState
+              title="Couldn’t load objects"
+              description={<span role="alert" className="break-all">{listing.error}</span>}
+              action={<Button variant="secondary" onClick={hardRefresh}>Retry</Button>}
+            />
+          </div>
         ) : visibleSizes.size === 0 ? (
           <div className="flex h-full items-center justify-center">
             <EmptyState
@@ -2147,10 +2191,7 @@ export default function ObjectBrowser() {
                     ref={(el) => {
                       if (el) el.indeterminate = someChecked;
                     }}
-                    onChange={(e) => {
-                      setSelection(new Set(e.target.checked ? allKeys : []));
-                      setLastSelected(null);
-                    }}
+                    onChange={(e) => selectAll(e.target.checked)}
                     disabled={allKeys.length === 0}
                     aria-label={filtering ? "Select matching files" : "Select all"}
                     title={filtering ? "Select matching files in loaded rows" : "Select all"}
@@ -2351,10 +2392,10 @@ export default function ObjectBrowser() {
                 Cancel
               </Button>
               <Button
-                disabled={!destination || destination === modal.key}
+                disabled={checkingRename || !destination || destination === modal.key}
                 onClick={handleRename}
               >
-                Rename
+                {checkingRename ? "Verifying…" : "Rename"}
               </Button>
             </div>
           </div>

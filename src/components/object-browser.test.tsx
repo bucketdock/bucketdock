@@ -16,6 +16,7 @@ import userEvent from "@testing-library/user-event";
 // the component can mount in jsdom without touching the desktop shell.
 
 const listObjectsMock = vi.fn();
+const getObjectMetadataMock = vi.fn();
 const renameObjectMock = vi.fn();
 const renamePrefixMock = vi.fn();
 const headObjectContentTypesMock = vi.fn().mockResolvedValue({});
@@ -28,6 +29,7 @@ vi.mock("@/lib/tauri", async () => {
   return {
     ...actual,
     listObjects: (...args: unknown[]) => listObjectsMock(...args),
+    getObjectMetadata: (...args: unknown[]) => getObjectMetadataMock(...args),
     renameObject: (...args: unknown[]) => renameObjectMock(...args),
     renamePrefix: (...args: unknown[]) => renamePrefixMock(...args),
     headObjectContentTypes: (...args: unknown[]) =>
@@ -41,6 +43,7 @@ vi.mock("@/lib/tauri", async () => {
 const enqueueUploadMock = vi.fn();
 const enqueueDownloadMock = vi.fn();
 const enqueueDeleteMock = vi.fn();
+const subscribeMock = vi.fn();
 vi.mock("@/store/transfers-store", () => ({
   useTransfersStore: Object.assign(
     (selector: (s: { enqueueUpload: () => void }) => unknown) =>
@@ -53,7 +56,7 @@ vi.mock("@/store/transfers-store", () => ({
         enqueueCopy: () => {},
         enqueueDelete: enqueueDeleteMock,
       }),
-      subscribe: () => () => {},
+      subscribe: (listener: unknown) => subscribeMock(listener),
     },
   ),
 }));
@@ -103,12 +106,16 @@ function seedStore(prefix = "") {
     prefix,
     back: [],
     forward: [],
-    buckets: {},
+    buckets: {
+      c1: ["my-bucket", "another", "other-bucket", "another-bucket"]
+        .map((name) => ({ name, creation_date: null })),
+    },
   });
 }
 
 beforeEach(() => {
   listObjectsMock.mockReset();
+  getObjectMetadataMock.mockReset();
   renameObjectMock.mockReset();
   renamePrefixMock.mockReset();
   headObjectContentTypesMock.mockReset();
@@ -120,6 +127,8 @@ beforeEach(() => {
   enqueueUploadMock.mockReset();
   enqueueDownloadMock.mockReset();
   enqueueDeleteMock.mockReset();
+  subscribeMock.mockReset();
+  subscribeMock.mockReturnValue(() => {});
   dialogOpenMock.mockReset();
   dialogSaveMock.mockReset();
   toastErrorMock.mockReset();
@@ -144,7 +153,7 @@ beforeEach(() => {
               key: "report.pdf",
               size: 1024,
               last_modified: null,
-              etag: null,
+              etag: "report-v1",
               storage_class: null,
             },
           ],
@@ -158,7 +167,7 @@ beforeEach(() => {
               key: "photos/cover.jpg",
               size: 2048,
               last_modified: null,
-              etag: null,
+              etag: "cover-v1",
               storage_class: null,
             },
           ],
@@ -169,6 +178,17 @@ beforeEach(() => {
   );
 });
 
+// Model an unrelated upload finishing while the browser is still open.
+async function refreshInBackground() {
+  const listener = subscribeMock.mock.lastCall![0];
+  await act(async () => {
+    listener({ items: [{
+      id: "upload", kind: "upload", status: "done",
+      params: { connectionId: "c1", bucket: "my-bucket", key: "other.jpg" },
+    }] });
+  });
+}
+
 describe("folderDisplayName", () => {
   it("returns the leaf folder name relative to a parent prefix", () => {
     expect(folderDisplayName("photos/", "")).toBe("photos");
@@ -177,6 +197,29 @@ describe("folderDisplayName", () => {
 });
 
 describe("ObjectBrowser top toolbar", () => {
+  it("drops checked rows that were replaced during a background refresh", async () => {
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByLabelText("Select report.pdf"));
+    listObjectsMock.mockResolvedValueOnce({
+      folders: [], files: [{ key: "report.pdf", size: 1024, etag: "report-v2" }],
+    });
+    await refreshInBackground();
+    expect(screen.getByLabelText("Select report.pdf")).not.toBeChecked();
+    expect(screen.queryByTestId("selection-count")).not.toBeInTheDocument();
+  });
+
+  it("removes actionable stale rows after a failed refresh and recovers on retry", async () => {
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByLabelText("Select report.pdf"));
+    listObjectsMock.mockRejectedValueOnce(new Error("Access denied"));
+    await refreshInBackground();
+    expect(screen.queryByText("report.pdf")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("selection-count")).not.toBeInTheDocument();
+    expect(screen.getByText("Access denied")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByLabelText("Select report.pdf")).not.toBeChecked();
+  });
+
   it("rejects stale children when a folder is expanded in two different buckets", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
@@ -380,7 +423,11 @@ describe("ObjectBrowser folder disclosure triangle", () => {
     fireEvent.change(dialog.getByDisplayValue(name), { target: { value } });
     expect(dialog.getByText(`my-bucket/${to}`)).toBeVisible();
     await user.click(dialog.getByRole("button", { name: "Rename" }));
-    expect(command).toHaveBeenCalledWith("c1", "my-bucket", from, to);
+    if (command === renameObjectMock) {
+      expect(command).toHaveBeenCalledWith("c1", "my-bucket", from, to, "cover-v1");
+    } else {
+      expect(command).toHaveBeenCalledWith("c1", "my-bucket", from, to);
+    }
     expect(screen.getByTestId("disclosure-photos/")).toHaveAttribute("aria-expanded", "false");
   });
 
@@ -651,6 +698,52 @@ describe("ObjectBrowser downloads", () => {
 });
 
 describe("ObjectBrowser context menu", () => {
+  it("keeps a filtered ancestor navigable without offering whole-folder operations", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    await user.click(await screen.findByTestId("disclosure-photos/"));
+    await user.type(screen.getByLabelText("Filter"), "cover.jpg");
+    fireEvent.contextMenu(screen.getByText("photos"));
+    for (const name of ["Download", "Copy to…", "Move to…", "Delete", "Rename"]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    }
+    await user.click(screen.getByRole("button", { name: "Open" }));
+    expect(useAppStore.getState().prefix).toBe("photos/");
+    expect(screen.getByLabelText("Filter")).toHaveValue("");
+  });
+
+  it("pins a missing ETag before Enter or the Rename button can submit", async () => {
+    listObjectsMock.mockResolvedValueOnce({
+      files: [{ key: "missing.csv", size: 31, etag: null }], folders: [],
+    });
+    let finish!: (value: { etag: string }) => void;
+    getObjectMetadataMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("missing.csv"));
+    fireEvent.click(screen.getByText("Rename"));
+    const input = screen.getByDisplayValue("missing.csv");
+    fireEvent.change(input, { target: { value: "draft.csv" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(renameObjectMock).not.toHaveBeenCalled();
+    await act(async () => finish({ etag: "initial" }));
+    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    expect(renameObjectMock).toHaveBeenCalledWith("c1", "my-bucket", "missing.csv", "draft.csv", "initial");
+  });
+
+  it("keeps the original ETag while a rename dialog is open", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("report.pdf"));
+    fireEvent.click(screen.getByText("Rename"));
+    listObjectsMock.mockResolvedValueOnce({
+      folders: [], files: [{ key: "report.pdf", size: 1024, etag: "report-v2" }],
+    });
+    await refreshInBackground();
+    fireEvent.change(screen.getByDisplayValue("report.pdf"), { target: { value: "draft.pdf" } });
+    await user.click(screen.getByRole("button", { name: "Rename" }));
+    expect(renameObjectMock).toHaveBeenCalledWith("c1", "my-bucket", "report.pdf", "draft.pdf", "report-v1");
+  });
+
   it("shows both Copy to… and Move to… for a file row", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
@@ -743,7 +836,7 @@ describe("ObjectBrowser context menu", () => {
     expect(enqueueDeleteMock.mock.calls[0][0]).toMatchObject({
       connectionId: "c1",
       bucket: "my-bucket",
-      keys: ["report.pdf"],
+      objects: [{ key: "report.pdf", etag: "report-v1" }],
     });
   });
 
@@ -854,9 +947,9 @@ describe("ObjectBrowser header bulk actions", () => {
   it("deletes all selected rows with the bulk selection delete flow", async () => {
     const user = userEvent.setup();
     const objects = [
-      { key: "photos/", size: 0 },
-      { key: "photos/cover.jpg", size: 1 },
-      { key: "photos/2024/archived.jpg", size: 2 },
+      { key: "photos/", size: 0, etag: "folder-v1" },
+      { key: "photos/cover.jpg", size: 1, etag: "cover-v1" },
+      { key: "photos/2024/archived.jpg", size: 2, etag: "old-v1" },
     ];
     listKeysUnderMock.mockResolvedValueOnce(objects);
     render(<ObjectBrowser />);
@@ -874,7 +967,7 @@ describe("ObjectBrowser header bulk actions", () => {
     expect(review.getByText(/Test ·/)).toHaveTextContent("my-bucket");
     expect(review.getByText(/1,?027 bytes/)).toBeVisible();
     expect(review.getByText("photos/2024/archived.jpg")).toBeVisible();
-    objects.push({ key: "photos/late.jpg", size: 100 });
+    objects.push({ key: "photos/late.jpg", size: 100, etag: "late" });
     await user.click(await screen.findByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(enqueueDeleteMock).toHaveBeenCalledTimes(1));
@@ -882,7 +975,12 @@ describe("ObjectBrowser header bulk actions", () => {
     expect(enqueueDeleteMock.mock.calls[0][0]).toMatchObject({
       connectionId: "c1",
       bucket: "my-bucket",
-      keys: ["report.pdf", "photos/", "photos/cover.jpg", "photos/2024/archived.jpg"],
+      objects: [
+        { key: "report.pdf", etag: "report-v1" },
+        { key: "photos/", etag: "folder-v1" },
+        { key: "photos/cover.jpg", etag: "cover-v1" },
+        { key: "photos/2024/archived.jpg", etag: "old-v1" },
+      ],
     });
   });
 });
@@ -970,7 +1068,7 @@ describe("ObjectBrowser selection / checkbox behaviour", () => {
     await user.click(await screen.findByRole("button", { name: "Delete" }));
     expect(listKeysUnderMock).not.toHaveBeenCalled();
     expect(enqueueDeleteMock).toHaveBeenCalledWith(expect.objectContaining({
-      keys: ["photos/cover.jpg"],
+      objects: [{ key: "photos/cover.jpg", etag: "cover-v1" }],
     }));
   });
 
@@ -1354,6 +1452,20 @@ describe("ObjectBrowser header layout", () => {
 });
 
 describe("ObjectBrowser delete flow", () => {
+  it("blocks deletion when the listing lacks an ETag and metadata lookup fails", async () => {
+    listObjectsMock.mockResolvedValueOnce({
+      files: [{ key: "missing.csv", size: 31, etag: null }], folders: [],
+    });
+    getObjectMetadataMock.mockRejectedValueOnce(new Error("Cannot read metadata"));
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("missing.csv"));
+    fireEvent.click(screen.getByText("Delete"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cannot read metadata");
+    expect(getObjectMetadataMock).toHaveBeenCalledWith("c1", "my-bucket", "missing.csv");
+    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+    expect(enqueueDeleteMock).not.toHaveBeenCalled();
+  });
+
   it("does not allow deletion when recursive enumeration fails", async () => {
     listKeysUnderMock.mockRejectedValueOnce(new Error("Access denied"));
     render(<ObjectBrowser />);
@@ -1367,7 +1479,7 @@ describe("ObjectBrowser delete flow", () => {
   it("keeps all reviewed keys accessible after the hundredth item", async () => {
     const user = userEvent.setup();
     listKeysUnderMock.mockResolvedValueOnce(Array.from({ length: 101 }, (_, index) => ({
-      key: `photos/${index}.jpg`, size: 1,
+      key: `photos/${index}.jpg`, size: 1, etag: `object-${index}`,
     })));
     render(<ObjectBrowser />);
     fireEvent.contextMenu(await screen.findByText("photos"));
@@ -1390,7 +1502,11 @@ describe("ObjectBrowser delete flow", () => {
     const deleteItem = await screen.findByText("Delete");
     await user.click(deleteItem);
 
-    // Confirm in the modal.
+    // A replacement visible on a background refresh isn't the object reviewed.
+    listObjectsMock.mockResolvedValueOnce({
+      folders: [], files: [{ key: "report.pdf", size: 1024, etag: "report-v2" }],
+    });
+    await refreshInBackground();
     const confirm = await screen.findByRole("button", { name: "Delete" });
     await user.click(confirm);
 
@@ -1398,7 +1514,7 @@ describe("ObjectBrowser delete flow", () => {
     expect(enqueueDeleteMock.mock.calls[0][0]).toMatchObject({
       connectionId: "c1",
       bucket: "my-bucket",
-      keys: ["report.pdf"],
+      objects: [{ key: "report.pdf", etag: "report-v1" }],
       name: "report.pdf",
     });
   });

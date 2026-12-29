@@ -135,22 +135,6 @@ export function downloadFile(
   return call("download_file", { connectionId, bucket, key, localPath });
 }
 
-export function deleteObject(
-  connectionId: string,
-  bucket: string,
-  key: string,
-): Promise<void> {
-  return call("delete_object", { connectionId, bucket, key });
-}
-
-export function deleteObjects(
-  connectionId: string,
-  bucket: string,
-  keys: string[],
-): Promise<void> {
-  return call("delete_objects", { connectionId, bucket, keys });
-}
-
 export function createFolder(
   connectionId: string,
   bucket: string,
@@ -164,8 +148,9 @@ export function renameObject(
   bucket: string,
   oldKey: string,
   newKey: string,
+  expectedEtag: string | null,
 ): Promise<void> {
-  return call("rename_object", { connectionId, bucket, oldKey, newKey });
+  return call("rename_object", { connectionId, bucket, oldKey, newKey, expectedEtag });
 }
 
 export function getPresignedUrl(
@@ -212,14 +197,6 @@ export function downloadFolder(
 ): Promise<[number, number]> {
   return call("download_folder", { connectionId, bucket, prefix, localDir });
 }
-export function deletePrefix(
-  connectionId: string,
-  bucket: string,
-  prefix: string,
-): Promise<number> {
-  return call("delete_prefix", { connectionId, bucket, prefix });
-}
-
 export function renamePrefix(
   connectionId: string,
   bucket: string,
@@ -390,17 +367,19 @@ export function cancelTransfer(transferId: string): Promise<void> {
   return call("cancel_transfer", { transferId });
 }
 
-/** Only the exact keys reviewed in the confirmation dialog. */
+export type ReviewedObject = Pick<ObjectInfo, "key" | "etag">;
+
+/** Carry the reviewed version of every key, including folder markers. */
 export function deleteTracked(
   connectionId: string,
   bucket: string,
-  keys: string[],
+  objects: ReviewedObject[],
   transferId: string,
 ): Promise<void> {
   return call("delete_tracked", {
     connectionId,
     bucket,
-    keys,
+    objects,
     transferId,
   });
 }

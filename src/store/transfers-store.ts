@@ -7,6 +7,7 @@ import {
   downloadFileTracked,
   transferObjectsTracked,
   type ObjectTransfer,
+  type ReviewedObject,
   deleteTracked,
 } from "@/lib/tauri";
 
@@ -36,7 +37,7 @@ export interface TransferParams {
   sourceFolder?: string;
   moveObjects?: ObjectTransfer[];
   // Delete (bulk)
-  deleteKeys?: string[];
+  deleteObjects?: ReviewedObject[];
 }
 
 export interface Transfer {
@@ -106,7 +107,7 @@ interface TransfersStore {
   enqueueDelete: (input: {
     connectionId: string;
     bucket: string;
-    keys: string[];
+    objects: ReviewedObject[];
     name: string;
     subtitle?: string;
   }) => string;
@@ -167,7 +168,7 @@ async function startTransfer(t: Transfer) {
       await deleteTracked(
         t.params.connectionId!,
         t.params.bucket!,
-        t.params.deleteKeys ?? [],
+        t.params.deleteObjects ?? [],
         t.id,
       );
     } else {
@@ -294,7 +295,10 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
     return id;
   },
 
-  enqueueDelete: ({ connectionId, bucket, keys, name, subtitle }) => {
+  enqueueDelete: ({ connectionId, bucket, objects, name, subtitle }) => {
+    if (!objects.length || objects.some((o) => !o.key || !o.etag)) {
+      throw new Error("Cannot delete without a reviewed object version.");
+    }
     const id = newId();
     const t: Transfer = {
       id,
@@ -303,11 +307,11 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
       subtitle,
       status: "running",
       loaded: 0,
-      total: keys.length,
+      total: objects.length,
       params: {
         connectionId,
         bucket,
-        deleteKeys: keys,
+        deleteObjects: objects,
       },
       createdAt: Date.now(),
     };

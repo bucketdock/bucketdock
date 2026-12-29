@@ -120,10 +120,10 @@ fn validate_plan(items: &[ObjectTransfer], same_bucket: bool) -> Result<()> {
     Ok(())
 }
 
-fn etag(value: Option<&str>) -> Result<&str> {
+pub(super) fn etag(value: Option<&str>) -> Result<&str> {
     value
         .map(|s| s.trim_matches('"'))
-        .filter(|s| !s.is_empty() && *s != "*")
+        .filter(|s| !s.trim().is_empty() && s.trim() != "*" && !s.contains(['"', '\r', '\n']))
         .ok_or_else(|| Error::S3("Cannot verify the object without an ETag".into()))
 }
 
@@ -181,11 +181,17 @@ impl S3Client {
         }
     }
 
-    pub async fn rename_object(&self, bucket: &str, old: &str, new: &str) -> Result<()> {
+    pub async fn rename_object(
+        &self,
+        bucket: &str,
+        old: &str,
+        new: &str,
+        expected_etag: Option<String>,
+    ) -> Result<()> {
         let item = ObjectTransfer {
             src_key: old.into(),
             dst_key: new.into(),
-            etag: None,
+            etag: expected_etag,
             source_folder: None,
         };
         self.transfer_objects(
@@ -295,6 +301,11 @@ impl S3Client {
         mut progress: impl FnMut(u64, u64) + Send,
     ) -> Result<u64> {
         validate_plan(&items, same_bucket)?;
+        if !matches!(mode, TransferMode::Copy) {
+            for item in &items {
+                etag(item.etag.as_deref())?;
+            }
+        }
         if let TransferMode::Move(stats) = mode {
             stats.planned.store(items.len(), Ordering::Relaxed);
         }
@@ -479,6 +490,7 @@ mod unit_tests {
     #[test]
     fn verifies_metadata_and_the_destination_write_receipt() {
         let source = ObjectMetadata {
+            version_id: None,
             expires: None,
             redirect: None,
             content_type: Some("text/plain".into()),

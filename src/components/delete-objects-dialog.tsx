@@ -1,29 +1,30 @@
 "use client";
 
 import * as React from "react";
-import { listKeysUnder, type Connection, type ObjectInfo } from "@/lib/tauri";
+import { getObjectMetadata, listKeysUnder, type Connection, type ObjectInfo, type ReviewedObject } from "@/lib/tauri";
 import { Button } from "./ui/button";
 import { Modal } from "./ui/modal";
 
 const PAGE_SIZE = 100;
-type Target = Pick<ObjectInfo, "key" | "size">;
+type Target = Pick<ObjectInfo, "key" | "size" | "etag">;
 
 interface Props {
   connection: Connection;
   bucket: string;
   selected: Target[];
   onClose: () => void;
-  onConfirm: (keys: string[]) => void;
+  onConfirm: (objects: ReviewedObject[]) => void;
 }
 
 export function DeleteObjectsDialog({ connection, bucket, selected, onClose, onConfirm }: Props) {
   const recursive = selected.some(({ key }) => key.endsWith("/"));
-  const [objects, setObjects] = React.useState<Target[] | null>(recursive ? null : selected);
+  const needsListing = recursive || selected.some(({ etag }) => !etag || etag === "*");
+  const [objects, setObjects] = React.useState<Target[] | null>(needsListing ? null : selected);
   const [error, setError] = React.useState<string | null>(null);
   const [page, setPage] = React.useState(0);
 
   React.useEffect(() => {
-    if (!recursive) return;
+    if (!needsListing) return;
     let active = true;
     async function enumerate() {
       // Snapshot the keys once. Passing prefixes to the queue would re-list
@@ -43,13 +44,22 @@ export function DeleteObjectsDialog({ connection, bucket, selected, onClose, onC
           targets.set(child.key, child);
         }
       }
+      // Some providers omit the ETag in listings. Resolve it before review,
+      // never after the user has confirmed a different set of objects.
+      for (const [key, object] of targets) {
+        if (object.etag && object.etag !== "*") continue;
+        const { etag, size } = await getObjectMetadata(connection.id, bucket, key);
+        if (!active) return;
+        if (!etag || etag === "*") throw new Error(`Cannot verify “${key}”.`);
+        targets.set(key, { key, size, etag });
+      }
       setObjects([...targets.values()]);
     }
     enumerate().catch((err) => {
       if (active) setError(err instanceof Error ? err.message : String(err));
     });
     return () => { active = false; };
-  }, [connection, bucket, selected, recursive]);
+  }, [connection, bucket, selected, needsListing]);
 
   const count = objects?.length ?? 0;
   const bytes = React.useMemo(
@@ -68,7 +78,7 @@ export function DeleteObjectsDialog({ connection, bucket, selected, onClose, onC
             Could not list all selected objects. {error}
           </p>
         ) : !objects ? (
-          <p role="status">Listing all objects in selected folders…</p>
+          <p role="status">Reviewing selected objects…</p>
         ) : count === 0 ? (
           <p role="status">No objects found. Refresh the listing and try again.</p>
         ) : (
@@ -98,7 +108,7 @@ export function DeleteObjectsDialog({ connection, bucket, selected, onClose, onC
           <Button
             variant="destructive"
             disabled={!count}
-            onClick={() => { if (objects?.length) onConfirm(objects.map(({ key }) => key)); }}
+            onClick={() => { if (objects?.length) onConfirm(objects.map(({ key, etag }) => ({ key, etag }))); }}
           >
             Delete
           </Button>

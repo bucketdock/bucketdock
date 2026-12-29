@@ -16,6 +16,7 @@ struct Step {
     route: &'static str,
     headers: Vec<(&'static str, &'static str)>,
     pause: Option<tokio::sync::oneshot::Sender<()>>,
+    xml_fragments: Vec<&'static str>,
     payload: Option<&'static [u8]>,
     response: HttpResponse,
 }
@@ -26,6 +27,7 @@ fn step(route: &'static str, status: u16, body: &'static str) -> Step {
         headers: Vec::new(),
         pause: None,
         payload: None,
+        xml_fragments: vec![],
         response: HttpResponse::new(status.try_into().unwrap(), SdkBody::from(body)),
     }
 }
@@ -52,12 +54,19 @@ impl HttpConnector for Script {
             );
         }
         HttpConnectorFuture::new(async move {
-            if let Some(payload) = next.payload {
+            if next.payload.is_some() || !next.xml_fragments.is_empty() {
                 let body = ByteStream::new(request.into_body())
                     .collect()
                     .await
                     .unwrap();
-                assert_eq!(body.into_bytes().as_ref(), payload);
+                let bytes = body.into_bytes();
+                if let Some(payload) = next.payload {
+                    assert_eq!(bytes.as_ref(), payload);
+                }
+                for fragment in next.xml_fragments {
+                    let xml = std::str::from_utf8(&bytes).unwrap();
+                    assert!(xml.contains(fragment), "Missing {fragment} in {xml}");
+                }
             }
             if let Some(notify) = next.pause {
                 notify.send(()).unwrap();
@@ -346,4 +355,118 @@ async fn cancelling_at_each_request_stops_all_subsequent_io() {
         assert_eq!(summary.contains("in flight"), index == 7);
         s3.assert_finished();
     }
+}
+
+fn reviewed(key: &str, tag: &str) -> crate::s3::ReviewedObject {
+    crate::s3::ReviewedObject {
+        key: key.into(),
+        etag: Some(tag.into()),
+    }
+}
+
+#[tokio::test]
+async fn stale_rename_cannot_copy_or_delete_a_new_version() {
+    let mock = script(vec![
+        step("HEAD /source/new", 404, ""),
+        head("HEAD /source/original", "\"updated\""),
+    ]);
+    let result = mock
+        .client()
+        .rename_object("source", "original", "new", Some("reviewed".into()))
+        .await;
+    assert!(result.unwrap_err().to_string().contains("Source changed"));
+    mock.assert_finished();
+}
+
+#[tokio::test]
+async fn missing_identity_aborts_before_any_write() {
+    let mock = script(vec![]);
+    let client = mock.client();
+    let mut objects: Vec<_> = (0..501)
+        .map(|i| reviewed(&format!("key-{i}"), "v1"))
+        .collect();
+    objects[500].etag = Some("*".into());
+    assert!(client
+        .delete_reviewed("source", &objects, true, |_| {})
+        .await
+        .is_err());
+    assert!(client
+        .rename_object("source", "old", "new", None)
+        .await
+        .is_err());
+    mock.assert_finished();
+}
+
+#[tokio::test]
+async fn conditional_batch_reports_changed_objects_without_retrying() {
+    let mut request = step(
+        "POST /source/",
+        200,
+        r#"<DeleteResult>
+        <Deleted><Key>old/</Key></Deleted>
+        <Error><Key>old/a</Key><Code>PreconditionFailed</Code></Error>
+    </DeleteResult>"#,
+    );
+    request.xml_fragments = vec![
+        "<Key>old/</Key><ETag>marker</ETag>",
+        "<Key>old/a</Key><ETag>reviewed</ETag>",
+    ];
+    let mock = script(vec![request]);
+    let objects = [reviewed("old/", "marker"), reviewed("old/a", "reviewed")];
+    let mut removed = 0;
+    let err = mock
+        .client()
+        .delete_reviewed("source", &objects, true, |n| removed = n)
+        .await
+        .unwrap_err();
+    assert_eq!(removed, 1);
+    assert!(err.to_string().contains("old/a (changed since review)"));
+    mock.assert_finished();
+}
+
+#[tokio::test]
+async fn compatible_storage_rechecks_each_version_and_sends_if_match() {
+    let mock = script(vec![
+        head("HEAD /source/old/a", "\"one\""),
+        delete("DELETE /source/old/a", "\"one\"", 204),
+        head("HEAD /source/old/b", "\"replacement\""),
+    ]);
+    let objects = [reviewed("old/a", "one"), reviewed("old/b", "two")];
+    let err = mock
+        .client()
+        .delete_reviewed("source", &objects, false, |_| {})
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("old/b changed"));
+    mock.assert_finished();
+}
+
+#[tokio::test]
+async fn incomplete_custom_metadata_blocks_rename_before_writing() {
+    let mut source = head("HEAD /source/original", "\"v1\"");
+    source
+        .response
+        .headers_mut()
+        .insert("x-amz-missing-meta", "1");
+    let mock = script(vec![step("HEAD /source/new", 404, ""), source]);
+    let err = mock
+        .client()
+        .rename_object("source", "original", "new", Some("v1".into()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("omitted metadata"));
+    mock.assert_finished();
+}
+
+#[tokio::test]
+async fn identical_etag_on_a_new_version_stops_cleanup() {
+    let mut steps = verified_copies();
+    let mut replacement = head("HEAD /source/old/a", "\"src\"");
+    replacement
+        .response
+        .headers_mut()
+        .insert("x-amz-version-id", "replacement");
+    steps.extend([head("HEAD /source/new/a", "\"dst\""), replacement]);
+    let err = rename(steps).await.unwrap_err();
+    assert!(err.to_string().contains("Source changed"));
 }

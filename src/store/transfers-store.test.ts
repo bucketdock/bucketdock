@@ -7,8 +7,6 @@ vi.mock("@/lib/tauri", () => ({
   downloadFileTracked: vi.fn().mockResolvedValue(undefined),
   transferObjectsTracked: vi.fn().mockResolvedValue(undefined),
   deleteTracked: vi.fn().mockResolvedValue(undefined),
-  deleteObject: vi.fn(),
-  deletePrefix: vi.fn(),
 }));
 
 const store = useTransfersStore.getState;
@@ -37,15 +35,14 @@ describe("move transfers", () => {
     store().applyProgress(id, 0, 0, "running");
     store().applyProgress(id, 100, 100, "done");
     expect(store().items[0].status).toBe("done");
-    expect(ipc.deleteObject).not.toHaveBeenCalled();
-    expect(ipc.deletePrefix).not.toHaveBeenCalled();
+    expect(ipc.deleteTracked).not.toHaveBeenCalled();
   });
 
   it("rejects an empty plan without touching either location", () => {
     expect(() => store().enqueueMove({ ...move, objects: [] })).toThrow(/no objects/i);
     expect(store().items).toHaveLength(0);
     expect(ipc.transferObjectsTracked).not.toHaveBeenCalled();
-    expect(ipc.deletePrefix).not.toHaveBeenCalled();
+    expect(ipc.deleteTracked).not.toHaveBeenCalled();
   });
 
   it("waits for cancellation acknowledgement and ignores late completion", () => {
@@ -59,8 +56,7 @@ describe("move transfers", () => {
     store().applyProgress(id, 20, 100, "cancelled");
     store().applyProgress(id, 100, 100, "done");
     expect(store().items[0].status).toBe("cancelled");
-    expect(ipc.deleteObject).not.toHaveBeenCalled();
-    expect(ipc.deletePrefix).not.toHaveBeenCalled();
+    expect(ipc.deleteTracked).not.toHaveBeenCalled();
   });
 
   it("requires a fresh review after a failed move", () => {
@@ -73,11 +69,11 @@ describe("move transfers", () => {
 });
 
 it("sends only reviewed keys for deletion, including folder markers", () => {
-  const keys = ["a.txt", "photos/", "photos/a.jpg"];
+  const objects = ["a.txt", "photos/", "photos/a.jpg"].map((key, i) => ({ key, etag: `v${i}` }));
   const id = store().enqueueDelete({
-    connectionId: "c1", bucket: "b", keys, name: "Delete 3 items",
+    connectionId: "c1", bucket: "b", objects, name: "Delete 3 items",
   });
-  expect(ipc.deleteTracked).toHaveBeenCalledWith("c1", "b", keys, id);
+  expect(ipc.deleteTracked).toHaveBeenCalledWith("c1", "b", objects, id);
   store().applyProgress(id, 1, 3, "failed");
   store().retry(id);
   expect(ipc.deleteTracked).toHaveBeenCalledTimes(1);
@@ -91,4 +87,11 @@ it("keeps the approved download root separate from an object path", () => {
   expect(ipc.downloadFileTracked).toHaveBeenCalledWith(
     "c1", "b", "photos/a.jpg", "photos/a.jpg", id, "/tmp/example",
   );
+});
+
+it("cannot start an unverified delete even if the dialog is bypassed", () => {
+  expect(() => store().enqueueDelete({
+    connectionId: "c1", bucket: "b", objects: [{ key: "new", etag: null }], name: "Delete",
+  })).toThrow(/reviewed/);
+  expect(ipc.deleteTracked).not.toHaveBeenCalled();
 });

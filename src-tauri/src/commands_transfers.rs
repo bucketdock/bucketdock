@@ -4,11 +4,12 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
-use crate::s3::{ConnectionLike, MoveSummary, ObjectTransfer, S3Client, TransferMode};
+use crate::s3::{
+    ConnectionLike, MoveSummary, ObjectTransfer, ReviewedObject, S3Client, TransferMode,
+};
 use crate::state::AppState;
 
 const TRANSFER_EVENT: &str = "transfer://progress";
-const DELETE_TRACKED_CHUNK: usize = 500;
 
 #[derive(Clone, Serialize)]
 struct TransferProgress<'a> {
@@ -30,15 +31,6 @@ fn emit(app: &AppHandle, id: &str, status: &str, loaded: u64, total: u64, error:
             error,
         },
     );
-}
-
-#[cfg(test)]
-fn chunk_count(total_items: usize, chunk_size: usize) -> usize {
-    if total_items == 0 {
-        0
-    } else {
-        total_items.div_ceil(chunk_size)
-    }
 }
 
 /// Run an async operation as a cancellable task, registering its abort handle
@@ -292,12 +284,12 @@ pub async fn cancel_transfer(transfer_id: String, state: State<'_, AppState>) ->
 pub async fn delete_tracked(
     connection_id: String,
     bucket: String,
-    keys: Vec<String>,
+    objects: Vec<ReviewedObject>,
     transfer_id: String,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<()> {
-    let total = keys.len() as u64;
+    let total = objects.len() as u64;
     run_tracked(
         app,
         &state,
@@ -311,31 +303,14 @@ pub async fn delete_tracked(
             let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
             emit(&app, &id, "running", 0, total, None);
 
-            // S3 DeleteObjects accepts up to 1000 keys per call. We chunk
-            // smaller than that on purpose so progress events arrive
-            // frequently and a cancel takes effect within one round-trip.
-            let mut loaded: u64 = 0;
-            for chunk in keys.chunks(DELETE_TRACKED_CHUNK) {
-                client.delete_objects(&bucket, chunk.to_vec()).await?;
-                loaded += chunk.len() as u64;
-                emit(&app, &id, "running", loaded, total, None);
-            }
-            Ok(loaded)
+            let aws = conn.provider == "aws" && conn.endpoint.as_deref().is_none_or(str::is_empty);
+            client
+                .delete_reviewed(&bucket, &objects, aws, |loaded| {
+                    emit(&app, &id, "running", loaded, total, None);
+                })
+                .await?;
+            Ok(total)
         },
     )
     .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{chunk_count, DELETE_TRACKED_CHUNK};
-
-    #[test]
-    fn delete_chunk_count_matches_expected_round_trips() {
-        assert_eq!(chunk_count(0, DELETE_TRACKED_CHUNK), 0);
-        assert_eq!(chunk_count(1, DELETE_TRACKED_CHUNK), 1);
-        assert_eq!(chunk_count(500, DELETE_TRACKED_CHUNK), 1);
-        assert_eq!(chunk_count(501, DELETE_TRACKED_CHUNK), 2);
-        assert_eq!(chunk_count(1500, DELETE_TRACKED_CHUNK), 3);
-    }
 }
