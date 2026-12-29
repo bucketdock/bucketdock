@@ -334,6 +334,23 @@ describe("transfer safety", () => {
     expect(existingObjectsMock).not.toHaveBeenCalled();
   });
 
+  it("requires a decision on conflicts and rechecks numbered alternatives", async () => {
+    existingObjectsMock.mockResolvedValueOnce(["photos/f.csv"]).mockResolvedValueOnce(["photos/f (2).csv"]);
+    const user = await submit(["f.csv"]);
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    expect(enqueueMoveMock.mock.calls[0][0].objects[0].dstKey).toBe("photos/f (3).csv");
+  });
+
+  it("skips the whole conflicting folder and retains its sources", async () => {
+    listKeysUnderMock.mockResolvedValue([{ key: "a/x" }, { key: "a/y" }]);
+    existingObjectsMock.mockResolvedValueOnce(["photos/a/x"]);
+    const user = await submit(["a/", "b"]);
+    await user.click(await screen.findByRole("button", { name: "Skip" }));
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([{ srcKey: "b" }]);
+    expect(listKeysUnderMock).toHaveBeenCalledTimes(1);
+  });
+
   it("revokes the plan when Escape closes a pending folder listing", async () => {
     let finish!: (value: { key: string }[]) => void;
     listKeysUnderMock.mockReturnValue(new Promise((resolve) => { finish = resolve; }));

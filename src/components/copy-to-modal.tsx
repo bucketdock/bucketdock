@@ -27,7 +27,7 @@ import {
   type BucketInfo,
 } from "@/lib/tauri";
 import { targetKey, type CopyTarget } from "@/lib/copy-targets";
-import { checkedObjects, planTransfer } from "@/lib/transfer-plan";
+import { checkedObjects, planTransfer, resolveConflicts, type TransferGroup } from "@/lib/transfer-plan";
 
 export interface CopyToModalProps {
   open: boolean;
@@ -84,6 +84,10 @@ function CopySession({
   const [dstBucket, setDstBucket] = React.useState("");
   const [selectedPrefix, setSelectedPrefix] = React.useState("");
   const [tree, setTree] = React.useState(emptyTree);
+  const [conflicts, setConflicts] = React.useState<{
+    groups: TransferGroup[];
+    existing: Set<string>;
+  } | null>(null);
   const generation = React.useRef(0);
   const requests = React.useRef(new Map<string, symbol>());
   const [profiles] = React.useState(connections);
@@ -127,6 +131,7 @@ function CopySession({
     setSelectedPrefix("");
     setNewFolderName("");
     setShowNewFolderInput(false);
+    setConflicts(null);
   }
 
   React.useEffect(() => {
@@ -196,6 +201,7 @@ function CopySession({
   function selectDestination(prefix: string) {
     if (busy) return;
     setSelectedPrefix(prefix);
+    setConflicts(null);
     setShowNewFolderInput(false);
     if (!tree[prefix]?.children && !tree[prefix]?.loading) void loadChildren(prefix);
   }
@@ -243,6 +249,7 @@ function CopySession({
       if (!(await loadChildren(parent)) || session !== generation.current) return;
       setTree((t) => ({ ...t, [parent]: { ...t[parent], expanded: true } }));
       setSelectedPrefix(fullPrefix);
+      setConflicts(null);
       await loadChildren(fullPrefix);
     } catch (err) {
       toast.error(
@@ -263,7 +270,7 @@ function CopySession({
     dstBucket, dstPrefixRaw: selectedPrefix,
   };
 
-  async function handleConfirm() {
+  async function handleConfirm(choice?: "skip" | "keep") {
     if (busy || !ready || !src || !dst || !keys.length) return;
     const session = generation.current;
     const active = () => session === generation.current &&
@@ -274,17 +281,32 @@ function CopySession({
     if (!active()) return;
     setExpanding(true);
     try {
-      const groups = await planTransfer(target, active, snapshot);
+      const original = choice && conflicts
+        ? conflicts.groups
+        : await planTransfer(target, active, snapshot);
       if (!active()) return;
-      const objects = checkedObjects(target, groups);
-      if (!objects.length) return;
-      const occupied = await existingObjects(dstConnId, dstBucket, objects.map((o) => o.dstKey));
-      if (!active()) return;
-      if (occupied.length) {
-        toast.error(`“${occupied[0]}” already exists. Choose another destination.`);
-        return;
+      const taken = new Set(conflicts?.existing);
+      let groups = original;
+      for (let attempt = 0; ; attempt++) {
+        if (choice) groups = resolveConflicts(original, taken, choice);
+        const objects = checkedObjects(target, groups);
+        if (!objects.length) {
+          toast.error("All items skipped. No changes were made.");
+          setConflicts(null);
+          return;
+        }
+        const occupied = await existingObjects(dstConnId, dstBucket, objects.map((o) => o.dstKey));
+        if (!active()) return;
+        if (!occupied.length) break;
+        for (const key of occupied) taken.add(key);
+        // Keep both may also collide with an earlier numbered copy.
+        if (choice !== "keep" || attempt >= 9) {
+          setConflicts({ groups: original, existing: taken });
+          return;
+        }
       }
       const location = { srcConnectionId, srcBucket, dstConnectionId: dstConnId, dstBucket };
+      const objects = groups.flatMap((group) => group.objects);
       if (mode === "move") {
         enqueueMove({
           ...location, objects,
@@ -659,8 +681,20 @@ function CopySession({
           <p className="text-xs break-all">Final path <code>{dstBucket}/{preview}</code></p>
         )}
         {keys.length > 1 && <p className="text-xs">Keep folders · Paths are relative to the current folder.</p>}
+        {conflicts && (
+          <p role="alert" className="text-xs break-words">
+            “{[...conflicts.existing][0]}” already exists. Keep both adds a number
+            to the name. Skip leaves the entire conflicting item at its source.
+          </p>
+        )}
         <div className="flex justify-end gap-2 mt-2">
           <Button variant="secondary" onClick={close}>Cancel</Button>
+          {conflicts ? (
+            <>
+              <Button variant="secondary" disabled={!ready || busy} onClick={() => handleConfirm("skip")}>Skip</Button>
+              <Button disabled={!ready || busy} onClick={() => handleConfirm("keep")}>Keep both</Button>
+            </>
+          ) : (
             <Button
               onClick={() => handleConfirm()}
               disabled={keys.length === 0 || !ready || busy}
@@ -668,6 +702,7 @@ function CopySession({
             >
               {expanding ? "Checking…" : verb}
             </Button>
+          )}
         </div>
       </div>
     </Modal>

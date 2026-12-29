@@ -55,6 +55,15 @@ export function selfCopyReason(t: CopyTarget): string | null {
   return null;
 }
 
+export function numberedName(key: string, n: number): string {
+  const parent = browseUp(key);
+  const folder = key.endsWith("/");
+  const name = key.slice(parent.length, folder ? -1 : undefined);
+  const dot = folder ? -1 : name.lastIndexOf(".");
+  const split = dot > 0 ? dot : name.length;
+  return `${parent}${name.slice(0, split)} (${n})${name.slice(split)}${folder ? "/" : ""}`;
+}
+
 // ── Folder-browser navigation helpers ────────────────────────────────────────
 //
 // The destination folder picker inside the copy modal is essentially a tiny

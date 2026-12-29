@@ -1,4 +1,4 @@
-import { selfCopyReason, targetKey, type CopyTarget } from "./copy-targets";
+import { selfCopyReason, targetKey, numberedName, type CopyTarget } from "./copy-targets";
 import { listKeysUnder, type ObjectTransfer } from "./tauri";
 
 export interface TransferGroup {
@@ -62,4 +62,34 @@ export async function planTransfer(
     groups.push({ source, target, objects });
   }
   return groups;
+}
+
+/** Resolve conflicts against the same manifest the user saw. Never split a
+ * folder move into a mix of skipped and deleted originals. */
+export function resolveConflicts(
+  groups: TransferGroup[],
+  existing: Set<string>,
+  choice: "skip" | "keep",
+): TransferGroup[] {
+  const reserved = new Set(groups.flatMap((g) => g.objects.map((o) => o.dstKey)));
+  const result: TransferGroup[] = [];
+  for (const group of groups) {
+    if (!group.objects.some((o) => existing.has(o.dstKey))) {
+      result.push(group);
+      continue;
+    }
+    if (choice === "skip") continue;
+    let n = 2;
+    for (;;) {
+      const target = numberedName(group.target, n++);
+      const objects = group.objects.map((o) => ({
+        ...o, dstKey: target + o.dstKey.slice(group.target.length),
+      }));
+      if (objects.some((o) => reserved.has(o.dstKey) || existing.has(o.dstKey))) continue;
+      for (const o of objects) reserved.add(o.dstKey);
+      result.push({ ...group, target, objects });
+      break;
+    }
+  }
+  return result;
 }
