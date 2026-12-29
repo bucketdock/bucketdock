@@ -1,11 +1,14 @@
 "use client";
 
 import { create } from "zustand";
+import { toast } from "sonner";
+import { useAppStore } from "./app-store";
 import {
   cancelTransfer,
   uploadFileTracked,
   downloadFileTracked,
   transferObjectsTracked,
+  type Connection,
   type ObjectTransfer,
   type ReviewedObject,
   deleteTracked,
@@ -48,6 +51,8 @@ export interface Transfer {
   subtitle?: string;
   status: TransferStatus;
   cancelRequested?: boolean;
+  /** Profile instances are replaced when even a secret-only edit is saved. */
+  retryProfiles?: Connection[];
   loaded: number;
   total: number;
   error?: string;
@@ -135,6 +140,12 @@ function isTerminal(status: TransferStatus): boolean {
   return status === "done" || status === "failed" || status === "cancelled";
 }
 
+function retryProfiles(...ids: string[]): Connection[] {
+  const { connections } = useAppStore.getState();
+  const profiles = connections.filter((profile) => ids.includes(profile.id));
+  return profiles.length === new Set(ids).size ? profiles : [];
+}
+
 function requestCancel(id: string) {
   void cancelTransfer(id).catch(() => {
     useTransfersStore.setState((s) => ({
@@ -216,9 +227,10 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
     const t: Transfer = {
       id,
       kind: "upload",
+      retryProfiles: retryProfiles(connectionId),
       name,
       subtitle,
-      status: "running",
+      status: "queued",
       loaded: 0,
       total: total ?? 0,
       params: { connectionId, bucket, key, localPath },
@@ -243,9 +255,10 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
     const t: Transfer = {
       id,
       kind: "download",
+      retryProfiles: retryProfiles(connectionId),
       name,
       subtitle,
-      status: "running",
+      status: "queued",
       loaded: 0,
       total: total ?? 0,
       params: { connectionId, bucket, key, localPath, downloadRoot },
@@ -273,9 +286,10 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
     const t: Transfer = {
       id,
       kind: "copy",
+      retryProfiles: retryProfiles(srcConnectionId, dstConnectionId),
       name,
       subtitle,
-      status: "running",
+      status: "queued",
       loaded: 0,
       total: total ?? 0,
       params: {
@@ -305,7 +319,7 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
       kind: "delete",
       name,
       subtitle,
-      status: "running",
+      status: "queued",
       loaded: 0,
       total: objects.length,
       params: {
@@ -340,7 +354,7 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
   },
 
   applyProgress: (id, loaded, total, status, error) => {
-    // A very fast click can reach Tauri before the move command. The first
+    // A very fast click can reach Tauri before the transfer command. The first
     // running event confirms registration, so repeat a pending request once.
     if (status === "running" && get().items.some(
       (it) => it.id === id && it.status === "queued" && it.cancelRequested,
@@ -374,14 +388,37 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
     requestCancel(id);
   },
 
-  retry: (id) => {
+  retry: async (id) => {
     const it = get().items.find((x) => x.id === id);
     // Destructive operations need a fresh review after a partial failure.
     if (!it || it.status !== "failed" || it.kind === "move" || it.kind === "delete") return;
+    const current = () => {
+      const { connections } = useAppStore.getState();
+      if (it.retryProfiles?.length && it.retryProfiles.every((p) => connections.includes(p))) {
+        return true;
+      }
+      toast.error("Connection settings changed. Start a new transfer from the current profile.");
+      return false;
+    };
+    if (!current()) return;
+    let params = it.params;
+    if (it.kind === "download" && !params.downloadRoot) {
+      // The old Save approval may refer to a file that has since changed.
+      try {
+        const { save } = await import("@tauri-apps/plugin-dialog");
+        const localPath = await save({ defaultPath: params.localPath });
+        if (!localPath || !get().items.includes(it) || !current()) return;
+        params = { ...params, localPath };
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+        return;
+      }
+    }
     const fresh: Transfer = {
       ...it,
+      params,
       id: newId(),
-      status: "running",
+      status: "queued",
       loaded: 0,
       error: undefined,
       createdAt: Date.now(),

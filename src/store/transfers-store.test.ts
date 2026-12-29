@@ -1,9 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { useAppStore } from "./app-store";
+import { save } from "@tauri-apps/plugin-dialog";
 import { useTransfersStore } from "@/store/transfers-store";
 import * as ipc from "@/lib/tauri";
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn() }));
 vi.mock("@/lib/tauri", () => ({
   cancelTransfer: vi.fn().mockResolvedValue(undefined),
+  uploadFileTracked: vi.fn().mockResolvedValue(undefined),
   downloadFileTracked: vi.fn().mockResolvedValue(undefined),
   transferObjectsTracked: vi.fn().mockResolvedValue(undefined),
   deleteTracked: vi.fn().mockResolvedValue(undefined),
@@ -22,6 +26,12 @@ const move = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useAppStore.setState({
+    connections: ["c1", "c2"].map((id) => ({
+      id, name: id, endpoint: null, region: "us-east-1", provider: "aws" as const,
+      access_key_id: "example", bucket_filter: null,
+    })),
+  });
   useTransfersStore.setState({ items: [], open: false });
 });
 
@@ -94,4 +104,48 @@ it("cannot start an unverified delete even if the dialog is bypassed", () => {
     connectionId: "c1", bucket: "b", objects: [{ key: "new", etag: null }], name: "Delete",
   })).toThrow(/reviewed/);
   expect(ipc.deleteTracked).not.toHaveBeenCalled();
+});
+
+const file = {
+  connectionId: "c1", bucket: "b", key: "key", localPath: "/tmp/first", name: "key",
+};
+
+it("requires fresh Save approval before retrying a failed replacement", async () => {
+  const id = store().enqueueDownload(file);
+  store().applyProgress(id, 0, 0, "failed");
+  vi.mocked(save).mockResolvedValueOnce(null).mockResolvedValueOnce("/tmp/second");
+  await store().retry(id);
+  expect(ipc.downloadFileTracked).toHaveBeenCalledTimes(1);
+  await store().retry(id);
+  expect(ipc.downloadFileTracked).toHaveBeenLastCalledWith(
+    "c1", "b", "key", "/tmp/second", expect.any(String), undefined,
+  );
+});
+
+it("does not retry uploads or copies after editing the destination in place", async () => {
+  const upload = store().enqueueUpload(file);
+  const copy = store().enqueueCopy({
+    srcConnectionId: "c2", srcBucket: "other", srcKey: "a",
+    dstConnectionId: "c1", dstBucket: "b", dstKey: "a", name: "a",
+  });
+  const state = useAppStore.getState();
+  state.updateConnectionLocal({ ...state.connections[0], endpoint: "https://other.invalid" });
+  for (const id of [upload, copy]) {
+    store().applyProgress(id, 0, 0, "failed");
+    await store().retry(id);
+  }
+  expect(ipc.uploadFileTracked).toHaveBeenCalledTimes(1);
+  expect(ipc.transferObjectsTracked).toHaveBeenCalledTimes(1);
+});
+
+it("repeats an early cancellation once when deletion is registered", () => {
+  const id = store().enqueueDelete({
+    connectionId: "c1", bucket: "b", objects: [{ key: "key", etag: "v1" }], name: "Delete",
+  });
+  store().cancel(id);
+  store().applyProgress(id, 0, 1, "running");
+  store().applyProgress(id, 0, 1, "running");
+  expect(ipc.cancelTransfer).toHaveBeenCalledTimes(2);
+  store().applyProgress(id, 0, 1, "cancelled");
+  expect(store().items[0].status).toBe("cancelled");
 });

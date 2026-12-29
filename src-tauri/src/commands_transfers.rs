@@ -1,7 +1,6 @@
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 use crate::s3::{
@@ -53,7 +52,13 @@ where
     let task_summary = summary.clone();
     let handle = {
         let mut transfers = state.transfers.lock().await;
-        let handle = tokio::spawn(async move { f(app_for_task, id_for_task, task_summary).await });
+        if transfers.contains_key(&transfer_id) {
+            return Err(Error::Other("Transfer already running".into()));
+        }
+        let handle = tokio::spawn(async move {
+            emit(&app_for_task, &id_for_task, "running", 0, total_hint, None);
+            f(app_for_task, id_for_task, task_summary).await
+        });
         transfers.insert(transfer_id.clone(), handle.abort_handle());
         handle
     };
@@ -121,51 +126,22 @@ pub async fn upload_file_tracked(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<()> {
-    let conn = state.get_connection(&connection_id).await?;
-    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    let total = std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
-
-    emit(&app, &transfer_id, "running", 0, total, None);
-
-    // Bridge sync progress callbacks from the upload task into async events.
-    // The `mpsc` channel decouples the upload's blocking-style callback from
-    // the Tauri event emitter, which needs `&AppHandle`.
-    let (tx, mut rx) = mpsc::unbounded_channel::<u64>();
-    let app_for_progress = app.clone();
-    let id_for_progress = transfer_id.clone();
-    let progress_task = tokio::spawn(async move {
-        while let Some(loaded) = rx.recv().await {
-            emit(
-                &app_for_progress,
-                &id_for_progress,
-                "running",
-                loaded,
-                loaded.max(total),
-                None,
-            );
-        }
-    });
-
-    let res = run_tracked(
-        app.clone(),
-        &state,
-        transfer_id.clone(),
-        total,
-        move |_app, _id, _| async move {
-            let (uploaded, _) = client
-                .upload_file_with_progress(&bucket, &key, &local_path, None, |loaded| {
-                    let _ = tx.send(loaded);
-                })
-                .await?;
-            Ok(uploaded)
-        },
-    )
-    .await;
-
-    // Stop the bridge once the task is done.
-    progress_task.abort();
-    let _ = progress_task.await;
-    res
+    run_tracked(app, &state, transfer_id, 0, move |app, id, _| async move {
+        let conn = app
+            .state::<AppState>()
+            .get_connection(&connection_id)
+            .await?;
+        let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
+        let total = tokio::fs::metadata(&local_path).await?.len();
+        emit(&app, &id, "running", 0, total, None);
+        let (uploaded, _) = client
+            .upload_file_with_progress(&bucket, &key, &local_path, None, |loaded| {
+                emit(&app, &id, "running", loaded, loaded.max(total), None);
+            })
+            .await?;
+        Ok(uploaded)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -231,7 +207,6 @@ pub async fn transfer_objects_tracked(
         transfer_id,
         0,
         move |app, id, summary| async move {
-            emit(&app, &id, "running", 0, 0, None);
             let state = app.state::<AppState>();
             let (src, dst) = {
                 let connections = state.connections.lock().await;
@@ -279,7 +254,7 @@ pub async fn transfer_objects_tracked(
 
 #[tauri::command]
 pub async fn cancel_transfer(transfer_id: String, state: State<'_, AppState>) -> Result<()> {
-    if let Some(handle) = state.transfers.lock().await.remove(&transfer_id) {
+    if let Some(handle) = state.transfers.lock().await.get(&transfer_id) {
         handle.abort();
     }
     Ok(())
@@ -307,8 +282,6 @@ pub async fn delete_tracked(
                 .get_connection(&connection_id)
                 .await?;
             let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-            emit(&app, &id, "running", 0, total, None);
-
             let aws = conn.provider == "aws" && conn.endpoint.as_deref().is_none_or(str::is_empty);
             client
                 .delete_reviewed(&bucket, &objects, aws, |loaded| {
