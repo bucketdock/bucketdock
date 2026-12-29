@@ -390,13 +390,19 @@ impl S3Client {
                 .build()
                 .map_err(fmt_sdk_err)?;
 
-            self.client
+            let response = self.client
                 .delete_objects()
                 .bucket(bucket)
                 .delete(delete)
                 .send()
                 .await
                 .map_err(fmt_sdk_err)?;
+            if let Some(first) = response.errors().first() {
+                return Err(Error::S3(format!(
+                    "Failed to delete {} object(s), including {} ({})",
+                    response.errors().len(), first.key().unwrap_or("unknown"), first.code().unwrap_or("unknown")
+                )));
+            }
         }
 
         Ok(())
@@ -457,7 +463,7 @@ impl S3Client {
                 .bucket(bucket)
                 .prefix(prefix);
 
-            if let Some(token) = continuation_token {
+            if let Some(token) = &continuation_token {
                 req = req.continuation_token(token);
             }
 
@@ -474,7 +480,10 @@ impl S3Client {
             }
 
             if resp.is_truncated().unwrap_or(false) {
-                continuation_token = resp.next_continuation_token().map(|s| s.to_string());
+                let next = resp.next_continuation_token()
+                    .filter(|t| !t.is_empty() && Some(*t) != continuation_token.as_deref())
+                    .ok_or_else(|| Error::S3("Incomplete listing, missing continuation token".into()))?;
+                continuation_token = Some(next.to_owned());
             } else {
                 break;
             }

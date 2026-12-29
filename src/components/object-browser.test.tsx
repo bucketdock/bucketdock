@@ -16,6 +16,8 @@ import userEvent from "@testing-library/user-event";
 // the component can mount in jsdom without touching the desktop shell.
 
 const listObjectsMock = vi.fn();
+const renameObjectMock = vi.fn();
+const renamePrefixMock = vi.fn();
 const headObjectContentTypesMock = vi.fn().mockResolvedValue({});
 const listKeysUnderMock = vi.fn().mockResolvedValue([]);
 const walkLocalFilesMock = vi.fn().mockResolvedValue([]);
@@ -26,6 +28,8 @@ vi.mock("@/lib/tauri", async () => {
   return {
     ...actual,
     listObjects: (...args: unknown[]) => listObjectsMock(...args),
+    renameObject: (...args: unknown[]) => renameObjectMock(...args),
+    renamePrefix: (...args: unknown[]) => renamePrefixMock(...args),
     headObjectContentTypes: (...args: unknown[]) =>
       headObjectContentTypesMock(...args),
     listKeysUnder: (...args: unknown[]) => listKeysUnderMock(...args),
@@ -102,6 +106,8 @@ function seedStore(prefix = "") {
 
 beforeEach(() => {
   listObjectsMock.mockReset();
+  renameObjectMock.mockReset();
+  renamePrefixMock.mockReset();
   headObjectContentTypesMock.mockReset();
   headObjectContentTypesMock.mockResolvedValue({});
   listKeysUnderMock.mockReset();
@@ -166,6 +172,42 @@ describe("folderDisplayName", () => {
 });
 
 describe("ObjectBrowser top toolbar", () => {
+  it("rejects stale children when a folder is expanded in two different buckets", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    const first = await screen.findByTestId("disclosure-photos/");
+    let finishOld!: (page: { folders: string[]; files: [] }) => void;
+    listObjectsMock.mockImplementationOnce(() => new Promise((resolve) => {
+      finishOld = resolve;
+    }));
+    await user.click(first);
+    await act(async () => { useAppStore.getState().selectBucket("another"); });
+    const second = await screen.findByTestId("disclosure-photos/");
+    let finishNew!: (page: { folders: string[]; files: [] }) => void;
+    listObjectsMock.mockImplementationOnce(() => new Promise((resolve) => {
+      finishNew = resolve;
+    }));
+    await user.click(second);
+    await act(async () => { finishOld({ folders: ["photos/old/"], files: [] }); });
+    expect(screen.queryByText("old")).not.toBeInTheDocument();
+    await act(async () => { finishNew({ folders: ["photos/new/"], files: [] }); });
+    expect(await screen.findByText("new")).toBeVisible();
+  });
+
+  it("discards a pending destructive dialog when the active profile changes", async () => {
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("report.pdf"));
+    fireEvent.click(screen.getByText("Delete"));
+    expect(await screen.findByRole("dialog")).toBeVisible();
+    await act(async () => {
+      const state = useAppStore.getState();
+      state.updateConnectionLocal({ ...state.connections[0], region: "eu-west-1" });
+      state.selectBucket("my-bucket");
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(enqueueDeleteMock).not.toHaveBeenCalled();
+  });
+
   it("clears old rows and expanded folders while a new bucket loads", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
@@ -319,6 +361,24 @@ describe("ObjectBrowser bottom path bar", () => {
 });
 
 describe("ObjectBrowser folder disclosure triangle", () => {
+  it.each([
+    ["cover.jpg", "new.jpg", "photos/cover.jpg", "photos/new.jpg", renameObjectMock],
+    ["2024", "2025", "photos/2024/", "photos/2025/", renamePrefixMock],
+  ] as const)("renames expanded %s inside its actual parent", async (name, value, from, to, command) => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    await user.click(await screen.findByTestId("disclosure-photos/"));
+    fireEvent.contextMenu(await screen.findByText(name));
+    await user.click(screen.getByText("Rename"));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByRole("button", { name: "Rename" })).toBeDisabled();
+    fireEvent.change(dialog.getByDisplayValue(name), { target: { value } });
+    expect(dialog.getByText(`my-bucket/${to}`)).toBeVisible();
+    await user.click(dialog.getByRole("button", { name: "Rename" }));
+    expect(command).toHaveBeenCalledWith("c1", "my-bucket", from, to);
+    expect(screen.getByTestId("disclosure-photos/")).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("expanding a folder fetches and renders its children indented", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
@@ -467,6 +527,27 @@ describe("ObjectBrowser upload split button", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(enqueueUploadMock).not.toHaveBeenCalled();
   });
+
+  it("stops a pending folder upload when the profile is edited in place", async () => {
+    const user = userEvent.setup();
+    dialogOpenMock.mockResolvedValueOnce("/tmp/photos");
+    let finish!: (entries: unknown[]) => void;
+    walkLocalFilesMock.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = resolve;
+    }));
+    render(<ObjectBrowser />);
+    await user.click(await screen.findByTestId("upload-button"));
+    await user.click(screen.getByTestId("upload-folder"));
+    await waitFor(() => expect(walkLocalFilesMock).toHaveBeenCalled());
+    await act(async () => {
+      const state = useAppStore.getState();
+      state.updateConnectionLocal({ ...state.connections[0], region: "eu-west-1" });
+      state.selectBucket("my-bucket");
+      finish([{ relative_path: "a.jpg", absolute_path: "/tmp/photos/a.jpg", size: 10 }]);
+    });
+    expect(enqueueUploadMock).not.toHaveBeenCalled();
+    expect(toastMessageMock).toHaveBeenCalledWith(expect.stringContaining("destination changed"));
+  });
 });
 
 describe("ObjectBrowser context menu", () => {
@@ -563,7 +644,6 @@ describe("ObjectBrowser context menu", () => {
       connectionId: "c1",
       bucket: "my-bucket",
       keys: ["report.pdf"],
-      prefixes: [],
     });
   });
 
@@ -673,6 +753,12 @@ describe("ObjectBrowser header bulk actions", () => {
 
   it("deletes all selected rows with the bulk selection delete flow", async () => {
     const user = userEvent.setup();
+    const objects = [
+      { key: "photos/", size: 0 },
+      { key: "photos/cover.jpg", size: 1 },
+      { key: "photos/2024/archived.jpg", size: 2 },
+    ];
+    listKeysUnderMock.mockResolvedValueOnce(objects);
     render(<ObjectBrowser />);
 
     await screen.findByText("report.pdf");
@@ -684,14 +770,19 @@ describe("ObjectBrowser header bulk actions", () => {
       code: "Delete",
       bubbles: true,
     });
+    const review = within(await screen.findByRole("dialog", { name: "Delete 4 objects?" }));
+    expect(review.getByText(/Test ·/)).toHaveTextContent("my-bucket");
+    expect(review.getByText(/1,?027 bytes/)).toBeVisible();
+    expect(review.getByText("photos/2024/archived.jpg")).toBeVisible();
+    objects.push({ key: "photos/late.jpg", size: 100 });
     await user.click(await screen.findByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(enqueueDeleteMock).toHaveBeenCalledTimes(1));
+    expect(listKeysUnderMock).toHaveBeenCalledTimes(1);
     expect(enqueueDeleteMock.mock.calls[0][0]).toMatchObject({
       connectionId: "c1",
       bucket: "my-bucket",
-      keys: ["report.pdf"],
-      prefixes: ["photos/"],
+      keys: ["report.pdf", "photos/", "photos/cover.jpg", "photos/2024/archived.jpg"],
     });
   });
 });
@@ -763,6 +854,57 @@ describe("ObjectBrowser folder size calculation", () => {
 });
 
 describe("ObjectBrowser selection / checkbox behaviour", () => {
+  it.each(["header", "shortcut"])("selects just filtered matches with the %s", async (method) => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    await user.click(await screen.findByTestId("disclosure-photos/"));
+    await user.click(screen.getByLabelText("Select report.pdf"));
+    await user.type(screen.getByLabelText("Filter"), "cover.jpg");
+    expect(screen.queryByTestId("selection-count")).not.toBeInTheDocument();
+    const header = screen.getByLabelText("Select matching files");
+    if (method === "header") await user.click(header);
+    else fireEvent.keyDown(header, { key: "a", metaKey: true });
+    expect(screen.getByLabelText("Select photos")).not.toBeChecked();
+    expect(screen.getByLabelText("Select cover.jpg")).toBeChecked();
+    fireEvent.keyDown(header, { key: "Delete" });
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    expect(listKeysUnderMock).not.toHaveBeenCalled();
+    expect(enqueueDeleteMock).toHaveBeenCalledWith(expect.objectContaining({
+      keys: ["photos/cover.jpg"],
+    }));
+  });
+
+  it("drops checked descendants after collapse", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    const disclosure = await screen.findByTestId("disclosure-photos/");
+    await user.click(disclosure);
+    await user.click(await screen.findByLabelText("Select cover.jpg"));
+    await user.click(disclosure);
+    expect(screen.queryByTestId("selection-count")).not.toBeInTheDocument();
+    await user.click(disclosure);
+    expect(await screen.findByLabelText("Select cover.jpg")).not.toBeChecked();
+  });
+
+  it("ignores context folders and hidden siblings in a filtered Shift range", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    const disclosure = await screen.findByTestId("disclosure-photos/");
+    listObjectsMock.mockResolvedValueOnce({
+      folders: ["photos/2024/"],
+      files: ["first.pdf", "secret.jpg", "second.pdf"].map((name) => ({
+        key: `photos/${name}`, size: 10,
+      })),
+    });
+    await user.click(disclosure);
+    await user.type(screen.getByLabelText("Filter"), ".pdf");
+    await user.click(screen.getByLabelText("Select first.pdf"));
+    fireEvent.click(screen.getByLabelText("Select report.pdf"), { shiftKey: true });
+    expect(screen.getByLabelText("Select photos")).not.toBeChecked();
+    expect(screen.getByLabelText("Select second.pdf")).toBeChecked();
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("3 selected");
+  });
+
   it("does not toggle a row's checkbox when clicking elsewhere on the row", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
@@ -1112,6 +1254,30 @@ describe("ObjectBrowser header layout", () => {
 });
 
 describe("ObjectBrowser delete flow", () => {
+  it("does not allow deletion when recursive enumeration fails", async () => {
+    listKeysUnderMock.mockRejectedValueOnce(new Error("Access denied"));
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("photos"));
+    fireEvent.click(screen.getByText("Delete"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Access denied");
+    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+    expect(enqueueDeleteMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps all reviewed keys accessible after the hundredth item", async () => {
+    const user = userEvent.setup();
+    listKeysUnderMock.mockResolvedValueOnce(Array.from({ length: 101 }, (_, index) => ({
+      key: `photos/${index}.jpg`, size: 1,
+    })));
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("photos"));
+    await user.click(screen.getByText("Delete"));
+    await user.click(await screen.findByRole("button", { name: "Next" }));
+    expect(screen.getByText("photos/100.jpg")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(enqueueDeleteMock).not.toHaveBeenCalled();
+  });
+
   it("enqueues a tracked delete instead of calling the backend directly", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
@@ -1133,7 +1299,6 @@ describe("ObjectBrowser delete flow", () => {
       connectionId: "c1",
       bucket: "my-bucket",
       keys: ["report.pdf"],
-      prefixes: [],
       name: "report.pdf",
     });
   });

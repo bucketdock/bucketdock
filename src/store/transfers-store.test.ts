@@ -219,12 +219,11 @@ describe("transfersStore.enqueueMove — folder items", () => {
 });
 
 describe("transfersStore.enqueueDelete", () => {
-  it("creates a delete transfer and invokes deleteTracked with both keys and prefixes", async () => {
+  it("creates a delete transfer and invokes deleteTracked with reviewed keys only", async () => {
     useTransfersStore.getState().enqueueDelete({
       connectionId: "c1",
       bucket: "b",
-      keys: ["a.txt", "b.txt"],
-      prefixes: ["photos/"],
+      keys: ["a.txt", "b.txt", "photos/"],
       name: "Delete 3 items",
     });
     await flush();
@@ -238,8 +237,7 @@ describe("transfersStore.enqueueDelete", () => {
     expect(deleteTrackedMock).toHaveBeenCalledWith(
       "c1",
       "b",
-      ["a.txt", "b.txt"],
-      ["photos/"],
+      ["a.txt", "b.txt", "photos/"],
       items[0].id,
     );
   });

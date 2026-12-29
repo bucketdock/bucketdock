@@ -35,7 +35,6 @@ export interface TransferParams {
   dstKey?: string;
   // Delete (bulk)
   deleteKeys?: string[];
-  deletePrefixes?: string[];
 }
 
 export interface Transfer {
@@ -106,18 +105,10 @@ interface TransfersStore {
     items: Array<MoveBatchItem>;
   }) => string;
 
-  /**
-   * Tracked bulk delete. Mixes individual object keys and folder
-   * (prefix) keys — the backend expands prefixes to all of their
-   * descendants and emits a single progress stream so even a folder with
-   * thousands of objects gets a visible bar instead of vanishing into a
-   * spinner. Returns the transfer id (mostly useful for tests).
-   */
   enqueueDelete: (input: {
     connectionId: string;
     bucket: string;
     keys: string[];
-    prefixes: string[];
     name: string;
     subtitle?: string;
   }) => string;
@@ -329,7 +320,6 @@ async function startTransfer(t: Transfer) {
         t.params.connectionId!,
         t.params.bucket!,
         t.params.deleteKeys ?? [],
-        t.params.deletePrefixes ?? [],
         t.id,
       );
     } else {
@@ -444,7 +434,7 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
     return id;
   },
 
-  enqueueDelete: ({ connectionId, bucket, keys, prefixes, name, subtitle }) => {
+  enqueueDelete: ({ connectionId, bucket, keys, name, subtitle }) => {
     const id = newId();
     const t: Transfer = {
       id,
@@ -452,16 +442,12 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
       name,
       subtitle,
       status: "running",
-      // Total is unknown until the backend has enumerated the prefixes.
-      // The backend will emit a `running` event with the discovered total
-      // almost immediately, so the bar reaches a sane scale on its own.
       loaded: 0,
-      total: 0,
+      total: keys.length,
       params: {
         connectionId,
         bucket,
         deleteKeys: keys,
-        deletePrefixes: prefixes,
       },
       createdAt: Date.now(),
     };
