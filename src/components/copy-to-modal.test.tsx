@@ -374,6 +374,7 @@ describe("transfer safety", () => {
   it("requires a decision on conflicts and rechecks numbered alternatives", async () => {
     existingObjectsMock.mockResolvedValueOnce(["photos/f.csv"]).mockResolvedValueOnce(["photos/f (2).csv"]);
     const user = await submit(["f.csv"]);
+    expect(screen.getByRole("alert")).toHaveTextContent("src-bucket/photos/f.csv");
     expect(enqueueMoveMock).not.toHaveBeenCalled();
     await user.click(await screen.findByRole("button", { name: "Keep both" }));
     expect(enqueueMoveMock.mock.calls[0][0].objects[0].dstKey).toBe("photos/f (3).csv");

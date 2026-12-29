@@ -538,13 +538,17 @@ function CopySession({
   }
 
   const verb = mode === "move" ? "Move" : "Copy";
+  const occupied = conflicts?.groups.filter((group) =>
+    conflicts.existing.has(group.target) ||
+    group.objects.some(({ dstKey }) => conflicts.existing.has(dstKey)),
+  ) ?? [];
 
   return (
     <Modal
       open={open}
       onClose={close}
       title={`${verb} ${keys.length} item${keys.length !== 1 ? "s" : ""} to…`}
-      className="max-w-lg"
+      className="max-w-lg max-h-[calc(100dvh-1.5rem)] overflow-y-auto"
     >
       <div className="flex flex-col gap-3">
         <p className="text-xs text-neutral-500 dark:text-neutral-400">
@@ -659,7 +663,7 @@ function CopySession({
             </Button>
           </div>
           <ul
-            className="h-56 min-h-40 max-h-[55vh] resize-y overflow-auto py-1 pane-scroll"
+            className="h-56 min-h-24 max-h-[clamp(6rem,calc(100dvh-28rem),55vh)] resize-y overflow-auto py-1 pane-scroll"
             aria-label="Destination folder tree"
           >
             {!profilesCurrent ? (
@@ -693,15 +697,19 @@ function CopySession({
         </div>
 
         {ready && preview && !conflicts && (
-          <p className="text-xs break-all">Final path <code>{dstBucket}/{preview}</code></p>
+          <p className="text-xs break-all max-h-12 overflow-y-auto">Final path <code>{dstBucket}/{preview}</code></p>
         )}
         {keys.length > 1 && <p className="text-xs">Keep folders · Paths are relative to the current folder.</p>}
         {current && conflicts && (
-          <p role="alert" className="text-xs break-words">
-            “{[...conflicts.existing][0]}” already exists. Keep both numbers each
-            conflicting name. Skip leaves every conflicting file or folder at its source,
-            including the entire contents of a skipped folder.
-          </p>
+          <div role="alert" className="text-xs space-y-1">
+            <p className="font-medium">
+              {occupied.length === 1 ? "One destination already exists" : `${occupied.length} destinations already exist`}
+            </p>
+            <ul className="max-h-12 overflow-y-auto font-mono break-all">
+              {occupied.map(({ target }) => <li key={target}>{dstBucket}/{target}</li>)}
+            </ul>
+            <p>Keep both adds a number to each name. Skip leaves these items at the source, including entire folders.</p>
+          </div>
         )}
         <div className="flex justify-end gap-2 mt-2">
           <Button variant="secondary" onClick={close}>Cancel</Button>
