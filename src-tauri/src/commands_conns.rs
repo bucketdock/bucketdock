@@ -15,28 +15,7 @@ pub async fn add_connection(
     input: ConnectionInput,
     state: State<'_, AppState>,
 ) -> Result<Connection> {
-    connections::validate_input(&input)?;
-
-    let id = uuid::Uuid::new_v4().to_string();
-    let conn = Connection {
-        id: id.clone(),
-        name: input.name,
-        provider: input.provider,
-        endpoint: input.endpoint,
-        region: input.region,
-        access_key_id: input.access_key_id,
-        secret_access_key: input.secret_access_key.clone(),
-        bucket_filter: input.bucket_filter,
-    };
-
-    connections::store_secret(&id, &input.secret_access_key)?;
-
-    let mut list = connections::load_metadata()?;
-    list.push(conn.clone());
-    connections::save_metadata(&list)?;
-
-    state.reload().await?;
-    Ok(conn)
+    state.save_connection(None, input).await
 }
 
 #[tauri::command]
@@ -45,52 +24,12 @@ pub async fn update_connection(
     input: ConnectionInput,
     state: State<'_, AppState>,
 ) -> Result<Connection> {
-    let mut list = connections::load_metadata()?;
-    let pos = list
-        .iter()
-        .position(|c| c.id == id)
-        .ok_or_else(|| Error::NotFound(id.clone()))?;
-
-    let resolved_secret = if input.secret_access_key.is_empty() {
-        connections::load_secret(&id)?
-    } else {
-        connections::store_secret(&id, &input.secret_access_key)?;
-        input.secret_access_key.clone()
-    };
-
-    // Validate against the resolved secret so we catch the case where the
-    // user blanked the field on a fresh connection, not just on edit.
-    let to_validate = ConnectionInput {
-        secret_access_key: resolved_secret.clone(),
-        ..input.clone()
-    };
-    connections::validate_input(&to_validate)?;
-
-    let conn = Connection {
-        id: id.clone(),
-        name: input.name,
-        provider: input.provider,
-        endpoint: input.endpoint,
-        region: input.region,
-        access_key_id: input.access_key_id,
-        secret_access_key: resolved_secret,
-        bucket_filter: input.bucket_filter,
-    };
-
-    list[pos] = conn.clone();
-    connections::save_metadata(&list)?;
-    state.reload().await?;
-    Ok(conn)
+    state.save_connection(Some(id), input).await
 }
 
 #[tauri::command]
 pub async fn delete_connection(id: String, state: State<'_, AppState>) -> Result<()> {
-    let mut list = connections::load_metadata()?;
-    list.retain(|c| c.id != id);
-    connections::save_metadata(&list)?;
-    connections::delete_secret(&id)?;
-    state.reload().await?;
-    Ok(())
+    state.delete_connection(&id).await
 }
 
 #[tauri::command]

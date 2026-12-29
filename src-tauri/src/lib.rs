@@ -31,8 +31,15 @@ pub fn run() {
             .build(),
         )?;
       }
-      let state = state::AppState::new().expect("init state");
+      let (state, credential_warning) = state::AppState::new().expect("init state");
       app.manage(state);
+      if let Some(message) = credential_warning {
+          use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+          app.dialog().message(message)
+              .title("Saved connections")
+              .kind(MessageDialogKind::Warning)
+              .show(|_| {});
+      }
 
       // ── Native application menu (macOS bar; Windows/Linux: window menu)
       let app_handle = app.handle();

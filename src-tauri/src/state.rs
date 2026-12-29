@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
-use crate::connections::{self, Connection};
+use crate::connections::{self, Connection, ConnectionInput, ConnectionStore};
 use crate::error::{Error, Result};
 
 pub struct AppState {
@@ -23,24 +23,34 @@ fn connections_to_map(with_secrets: Vec<Connection>) -> HashMap<String, Connecti
 }
 
 impl AppState {
-    pub fn new() -> Result<Self> {
+    pub fn new() -> Result<(Self, Option<&'static str>)> {
         let data_dir = connections::data_dir();
-        let metas = connections::load_metadata()?;
-        let with_secrets = connections::merge_secrets(metas)?;
-        let map = connections_to_map(with_secrets);
-        Ok(Self {
-            connections: Mutex::new(map),
+        let (list, warning) = ConnectionStore::open().load()?;
+        let state = Self {
+            connections: Mutex::new(connections_to_map(list)),
             data_dir,
             transfers: Mutex::new(HashMap::new()),
-        })
+        };
+        Ok((state, warning))
     }
 
-    pub async fn reload(&self) -> Result<()> {
-        let metas = connections::load_metadata()?;
-        let with_secrets = connections::merge_secrets(metas)?;
-        let map = connections_to_map(with_secrets);
-        let mut guard = self.connections.lock().await;
-        *guard = map;
+    // Serialize the entire read/modify/write of both stores. Update the cache
+    // only after a verified commit, without a fallible post-commit reload.
+    pub async fn save_connection(
+        &self,
+        id: Option<String>,
+        input: ConnectionInput,
+    ) -> Result<Connection> {
+        let mut connections = self.connections.lock().await;
+        let conn = ConnectionStore::open().save(id, input)?;
+        connections.insert(conn.id.clone(), conn.clone());
+        Ok(conn)
+    }
+
+    pub async fn delete_connection(&self, id: &str) -> Result<()> {
+        let mut connections = self.connections.lock().await;
+        ConnectionStore::open().delete(id)?;
+        connections.remove(id);
         Ok(())
     }
 
