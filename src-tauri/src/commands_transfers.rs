@@ -180,26 +180,32 @@ pub async fn download_file_tracked(
     app: AppHandle,
 ) -> Result<()> {
     run_tracked(app, &state, transfer_id, 0, move |app, id, _| async move {
+        // A single Save grants replacement permission for the original
+        // destination only. Snapshot it before waiting behind other jobs.
+        let single = if download_root.is_none() {
+            Some(crate::downloads::Download::start(&local_path, None)?)
+        } else {
+            None
+        };
         let conn = app
             .state::<AppState>()
             .get_connection(&connection_id)
             .await?;
-        // Wait inside the tracked task so queued downloads can be cancelled
-        // before opening a client, a directory descriptor or a partial file.
+        // Bulk jobs wait for a slot before opening any directories or files.
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let _slot = SLOTS
             .acquire()
             .await
             .expect("download semaphore is never closed");
+        let destination = match single {
+            Some(download) => download,
+            None => crate::downloads::Download::start(&local_path, download_root.as_deref())?,
+        };
         let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
         client
-            .download_with_progress(
-                &bucket,
-                &key,
-                &local_path,
-                download_root.as_deref(),
-                |loaded, total| emit(&app, &id, "running", loaded, total, None),
-            )
+            .download_with_progress(&bucket, &key, destination, |loaded, total| {
+                emit(&app, &id, "running", loaded, total, None)
+            })
             .await
     })
     .await

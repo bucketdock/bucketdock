@@ -75,9 +75,8 @@ fn conflict(name: &str) -> io::Error {
     )
 }
 
-#[derive(PartialEq)]
 enum OnConflict {
-    Replace,
+    Replace(fs::Stat),
     KeepBoth,
     Fail,
 }
@@ -99,16 +98,18 @@ pub(crate) struct Download {
 impl Download {
     pub(crate) fn start(local_path: &str, root: Option<&str>) -> io::Result<Self> {
         let (parent, name) = destination(local_path, root)?;
-        let exists = match fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => false,
-            Ok(info) if FileType::from_raw_mode(info.st_mode) == FileType::RegularFile => true,
+        let original = match fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => None,
+            Ok(info) if FileType::from_raw_mode(info.st_mode) == FileType::RegularFile => {
+                Some(info)
+            }
             Ok(_) => return Err(conflict(name)),
             Err(error) => return Err(error.into()),
         };
         let on_conflict = if root.is_some() {
             OnConflict::KeepBoth
-        } else if exists {
-            OnConflict::Replace
+        } else if let Some(snapshot) = original {
+            OnConflict::Replace(snapshot)
         } else {
             // A file appearing after the Save dialog was never approved for replacement.
             OnConflict::Fail
@@ -135,6 +136,11 @@ impl Download {
         expected: Option<u64>,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<u64> {
+        if expected.is_none() && matches!(self.on_conflict, OnConflict::Replace(_)) {
+            return Err(Error::S3(
+                "Cannot verify the download length. The original was kept.".into(),
+            ));
+        }
         let mut loaded = 0;
         let mut last_emit = 0;
         progress(0, expected.unwrap_or(0));
@@ -153,6 +159,7 @@ impl Download {
             ));
         }
         self.file.flush().await?;
+        self.file.sync_all().await?;
         self.commit()?;
         Ok(loaded)
     }
@@ -160,7 +167,29 @@ impl Download {
     fn commit(&mut self) -> io::Result<()> {
         let dir = &self.parent;
         let from = self.partial.as_str();
-        if self.on_conflict == OnConflict::Replace {
+        if let OnConflict::Replace(original) = &self.on_conflict {
+            // Serialize overlapping Save operations in this instance. Never
+            // replace a different file or an edited copy of the original.
+            static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = PUBLISH
+                .lock()
+                .map_err(|_| io::Error::other("Could not save file"))?;
+            let now = fs::statat(dir, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(now.st_mode) != FileType::RegularFile
+                || now.st_dev != original.st_dev
+                || now.st_ino != original.st_ino
+                || now.st_size != original.st_size
+                || (now.st_mtime, now.st_mtime_nsec) != (original.st_mtime, original.st_mtime_nsec)
+                || (now.st_ctime, now.st_ctime_nsec) != (original.st_ctime, original.st_ctime_nsec)
+            {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "“{}” changed during download. The local file was kept.",
+                        self.name
+                    ),
+                ));
+            }
             fs::renameat(dir, from, dir, self.name.as_str())?;
         } else {
             // Every candidate, including a numbered copy, is published with
@@ -168,9 +197,12 @@ impl Download {
             let mut candidate = self.name.clone();
             let mut next = 2;
             loop {
-                match fs::renameat_with(dir, from, dir, candidate.as_str(), RenameFlags::NOREPLACE) {
+                match fs::renameat_with(dir, from, dir, candidate.as_str(), RenameFlags::NOREPLACE)
+                {
                     Ok(()) => break,
-                    Err(Errno::EXIST) if self.on_conflict == OnConflict::KeepBoth && next <= 10_000 => {
+                    Err(Errno::EXIST)
+                        if matches!(self.on_conflict, OnConflict::KeepBoth) && next <= 10_000 =>
+                    {
                         candidate = numbered_name(&self.name, next);
                         next += 1;
                     }
@@ -204,10 +236,22 @@ mod tests {
     fn validates_paths_before_creating_any_directories() {
         let dir = tempdir().unwrap();
         for path in [
-            "", "/absolute", "parent/../file", "parent/./file", "parent//file",
-            "parent/", "parent/..", "parent/.", "a\\b", "C:/file", "nul\0byte",
+            "",
+            "/absolute",
+            "parent/../file",
+            "parent/./file",
+            "parent//file",
+            "parent/",
+            "parent/..",
+            "parent/.",
+            "a\\b",
+            "C:/file",
+            "nul\0byte",
         ] {
-            assert!(Download::start(path, dir.path().to_str()).is_err(), "{path:?}");
+            assert!(
+                Download::start(path, dir.path().to_str()).is_err(),
+                "{path:?}"
+            );
         }
         assert!(Download::start("relative", None).is_err());
         assert!(Download::start("relative", Some("relative")).is_err());
@@ -298,8 +342,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fs::read(dir.path().join("photo.jpg")).unwrap(), b"first");
-        assert_eq!(fs::read(dir.path().join("photo (2).jpg")).unwrap(), b"second");
-        assert_eq!(fs::read(dir.path().join("photo (3).jpg")).unwrap(), b"third");
+        assert_eq!(
+            fs::read(dir.path().join("photo (2).jpg")).unwrap(),
+            b"second"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("photo (3).jpg")).unwrap(),
+            b"third"
+        );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
@@ -325,6 +375,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_save_rechecks_existing_destination_before_replacement() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("draft.txt");
+        for replace in [false, true] {
+            fs::write(&target, b"old draft").unwrap();
+            let pending = Download::start(target.to_str().unwrap(), None).unwrap();
+            if replace {
+                fs::rename(&target, dir.path().join("backup")).unwrap();
+            }
+            fs::write(&target, b"latest draft").unwrap();
+            let result = pending
+                .write(ByteStream::from_static(b"remote"), Some(6), |_, _| {})
+                .await;
+            assert!(result.is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"latest draft");
+            assert!(fs::read_dir(dir.path()).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".part")));
+        }
+    }
+
+    #[tokio::test]
+    async fn single_save_keeps_original_when_length_is_unknown() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("draft.txt");
+        fs::write(&path, b"saved").unwrap();
+        let result = Download::start(path.to_str().unwrap(), None)
+            .unwrap()
+            .write(ByteStream::from_static(b"data"), None, |_, _| {})
+            .await;
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"saved");
+    }
+
+    #[tokio::test]
     async fn case_aliases_follow_the_destination_filesystem() {
         let dir = tempdir().unwrap();
         let uppercase = dir.path().join("PHOTO.JPG");
@@ -336,7 +423,11 @@ mod tests {
             .write(ByteStream::from_static(b"second"), None, |_, _| {})
             .await
             .unwrap();
-        let saved = if aliases { dir.path().join("PHOTO (2).JPG") } else { uppercase };
+        let saved = if aliases {
+            dir.path().join("PHOTO (2).JPG")
+        } else {
+            uppercase
+        };
         assert_eq!(fs::read(saved).unwrap(), b"second");
         assert_eq!(fs::read(lowercase).unwrap(), b"first");
     }

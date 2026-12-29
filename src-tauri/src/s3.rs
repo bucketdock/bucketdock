@@ -328,7 +328,8 @@ impl S3Client {
     }
 
     pub async fn download_file(&self, bucket: &str, key: &str, local_path: &str) -> Result<()> {
-        self.download_with_progress(bucket, key, local_path, None, |_, _| {})
+        let destination = crate::downloads::Download::start(local_path, None)?;
+        self.download_with_progress(bucket, key, destination, |_, _| {})
             .await?;
         Ok(())
     }
@@ -337,11 +338,9 @@ impl S3Client {
         &self,
         bucket: &str,
         key: &str,
-        local_path: &str,
-        download_root: Option<&str>,
+        destination: crate::downloads::Download,
         progress: impl FnMut(u64, u64) + Send,
     ) -> Result<u64> {
-        let destination = crate::downloads::Download::start(local_path, download_root)?;
         let resp = self
             .client
             .get_object()
@@ -350,8 +349,19 @@ impl S3Client {
             .send()
             .await
             .map_err(fmt_sdk_err)?;
-        let expected = resp.content_length().and_then(|n| u64::try_from(n).ok());
-        destination.write(resp.body, expected, progress).await
+        let expected = match resp.content_length().and_then(|n| u64::try_from(n).ok()) {
+            Some(size) => size,
+            None => {
+                // A chunked response has no length. Use a HEAD only if its
+                // identity matches the exact body we are about to publish.
+                let current = self.get_object_metadata(bucket, key).await?;
+                if relocation::etag(current.etag.as_deref())? != relocation::etag(resp.e_tag())? {
+                    return Err(Error::S3("Source changed during download.".into()));
+                }
+                current.size as u64
+            }
+        };
+        destination.write(resp.body, Some(expected), progress).await
     }
 
     // -----------------------------------------------------------------------
@@ -490,8 +500,9 @@ impl S3Client {
                 continue;
             }
             let relative = crate::downloads::folder_path(prefix, key)?;
+            let destination = crate::downloads::Download::start(&relative, Some(local_dir))?;
             let size = self
-                .download_with_progress(bucket, key, &relative, Some(local_dir), |_, _| {})
+                .download_with_progress(bucket, key, destination, |_, _| {})
                 .await?;
             file_count += 1;
             total_bytes += size;
