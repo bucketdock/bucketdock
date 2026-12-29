@@ -25,21 +25,43 @@ export function normalizeDstPrefix(raw: string): string {
   return p.endsWith("/") ? p : p + "/";
 }
 
+/** A saved profile ID is not a storage identity. URL handles host case and
+ * default ports while preserving the case of endpoint-specific base paths. */
+export function endpointIdentity(endpoint: string | null): string {
+  const raw = endpoint?.trim() ?? "";
+  if (!raw) return "";
+  try {
+    const url = new URL(raw);
+    url.hostname = url.hostname.replace(/\.$/, "");
+    return url.origin + url.pathname.replace(/\/+$/, "");
+  } catch {
+    return raw.replace(/\/+$/, "");
+  }
+}
+
 /** A single expanded row is relative to its own parent. Multiple rows
  * retain their directory structure relative to the browser. */
 export function targetKey(t: CopyTarget, key: string): string {
   const parent = t.selectedKeys.length === 1 ? browseUp(key) : t.srcPrefix;
-  if (!key.startsWith(parent) || key === parent) {
+  if (!key.startsWith(t.srcPrefix) || key === t.srcPrefix || !key.startsWith(parent) || key === parent) {
     throw new Error("Selection changed. Select the objects again.");
   }
   return enterFolderPrefix(t.dstPrefixRaw) + key.slice(parent.length);
 }
 
 export function selfCopyReason(t: CopyTarget): string | null {
+  const sources = new Set(t.selectedKeys);
+  if (sources.size !== t.selectedKeys.length) return "Choose each object only once.";
+  for (const key of sources) {
+    for (let i = key.indexOf("/"); i >= 0 && i < key.length - 1; i = key.indexOf("/", i + 1)) {
+      if (sources.has(key.slice(0, i + 1))) {
+        return "Choose either a folder or items inside it.";
+      }
+    }
+  }
   if (t.dstConnectionId !== t.srcConnectionId || t.dstBucket !== t.srcBucket) {
     return null;
   }
-  const sources = new Set(t.selectedKeys);
   const folders = t.selectedKeys.filter((key) => key.endsWith("/"));
   for (const key of sources) {
     const target = targetKey(t, key);

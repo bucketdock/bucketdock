@@ -12,6 +12,7 @@ import userEvent from "@testing-library/user-event";
 const listBucketsMock = vi.fn();
 const listObjectsMock = vi.fn();
 const listKeysUnderMock = vi.fn();
+const getObjectMetadataMock = vi.fn();
 const existingObjectsMock = vi.fn();
 const createFolderMock = vi.fn();
 const enqueueCopyMock = vi.fn();
@@ -19,6 +20,7 @@ const enqueueMoveMock = vi.fn();
 
 vi.mock("@/lib/tauri", () => ({
   existingObjects: (...args: unknown[]) => existingObjectsMock(...args),
+  getObjectMetadata: (...args: unknown[]) => getObjectMetadataMock(...args),
   listBuckets: (...args: unknown[]) => listBucketsMock(...args),
   listObjects: (...args: unknown[]) => listObjectsMock(...args),
   listKeysUnder: (...args: unknown[]) => listKeysUnderMock(...args),
@@ -82,6 +84,7 @@ beforeEach(() => {
   listBucketsMock.mockReset();
   listObjectsMock.mockReset();
   listKeysUnderMock.mockReset();
+  getObjectMetadataMock.mockReset().mockResolvedValue({ etag: "metadata-etag" });
   existingObjectsMock.mockReset().mockResolvedValue([]);
   createFolderMock.mockReset();
   enqueueCopyMock.mockReset();
@@ -316,6 +319,40 @@ describe("transfer safety", () => {
     ]);
   });
 
+  it("pins metadata for missing file and folder ETags before conflict review", async () => {
+    listKeysUnderMock.mockResolvedValue([{ key: "a/", etag: null }, { key: "a/child", etag: "v1" }]);
+    existingObjectsMock.mockResolvedValueOnce(["photos/file.txt"]);
+    const user = await submit(["file.txt", "a/"]);
+    await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    expect(getObjectMetadataMock.mock.calls).toEqual([
+      ["c1", "src-bucket", "file.txt"], ["c1", "src-bucket", "a/"],
+    ]);
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([
+      { srcKey: "file.txt", dstKey: "photos/file (2).txt", etag: "metadata-etag" },
+      { srcKey: "a/", etag: "metadata-etag" },
+      { srcKey: "a/child", etag: "v1" },
+    ]);
+  });
+
+  it.each([null, "", "*", '"*"', '"   "'])("queues nothing when metadata has an invalid ETag (%s)", async (etag) => {
+    getObjectMetadataMock.mockResolvedValueOnce({ etag });
+    await submit(["file.txt"]);
+    expect(getObjectMetadataMock).toHaveBeenCalledOnce();
+    expect(existingObjectsMock).not.toHaveBeenCalled();
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+  });
+
+  it("ignores an ETag lookup after the dialog is cancelled", async () => {
+    let finish!: (metadata: { etag: string }) => void;
+    getObjectMetadataMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const user = await submit(["f.csv", "g.csv"]);
+    await user.keyboard("{Escape}");
+    await act(async () => finish({ etag: "late" }));
+    expect(getObjectMetadataMock).toHaveBeenCalledOnce();
+    expect(existingObjectsMock).not.toHaveBeenCalled();
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+  });
+
   it("moves empty folders as objects, including nested markers", async () => {
     listKeysUnderMock.mockResolvedValue([{ key: "a/", etag: "v1" }, { key: "a/b/", etag: "v2" }]);
     await submit(["a/"]);
@@ -340,6 +377,66 @@ describe("transfer safety", () => {
     expect(enqueueMoveMock).not.toHaveBeenCalled();
     await user.click(await screen.findByRole("button", { name: "Keep both" }));
     expect(enqueueMoveMock.mock.calls[0][0].objects[0].dstKey).toBe("photos/f (3).csv");
+  });
+
+  it("keeps both without merging into a different selected implicit folder", async () => {
+    listKeysUnderMock
+      .mockResolvedValueOnce([{ key: "a/x" }])
+      .mockResolvedValueOnce([{ key: "a (2)/y" }]);
+    existingObjectsMock.mockResolvedValueOnce(["photos/a/x"]);
+    const user = await submit(["a/", "a (2)/"]);
+    await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([
+      { srcKey: "a/x", dstKey: "photos/a (3)/x" },
+      { srcKey: "a (2)/y", dstKey: "photos/a (2)/y" },
+    ]);
+  });
+
+  it("reserves selected sources when choosing a numbered replacement", async () => {
+    existingObjectsMock.mockResolvedValueOnce(["photos/f.csv"]);
+    const user = await submit(["f.csv", "photos/f (2).csv"]);
+    await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    expect(enqueueMoveMock).toHaveBeenCalledTimes(1);
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([
+      { srcKey: "f.csv", dstKey: "photos/f (3).csv" },
+      { srcKey: "photos/f (2).csv", dstKey: "photos/photos/f (2).csv" },
+    ]);
+  });
+
+  it("probes implicit destination folders even when their children differ", async () => {
+    listKeysUnderMock.mockResolvedValue([{ key: "a/file", etag: "original" }]);
+    existingObjectsMock.mockResolvedValueOnce(["photos/a/"]).mockResolvedValueOnce(["photos/a (2)/"]);
+    const user = await submit(["a/"]);
+    await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    expect(existingObjectsMock).toHaveBeenLastCalledWith(
+      "c1", "src-bucket", ["photos/a (3)/file"], ["photos/a (3)/"],
+    );
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([
+      { srcKey: "a/file", dstKey: "photos/a (3)/file", sourceFolder: "a/", etag: "original" },
+    ]);
+    expect(listKeysUnderMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips an occupied implicit folder even without a marker or direct key conflict", async () => {
+    listKeysUnderMock.mockResolvedValue([{ key: "a/file" }]);
+    existingObjectsMock.mockResolvedValueOnce(["photos/a/"]);
+    const user = await submit(["a/", "unrelated"]);
+    await user.click(await screen.findByRole("button", { name: "Skip" }));
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([{ srcKey: "unrelated" }]);
+  });
+
+  it("does not revive a pending Keep both when a source listing changes and reverts", async () => {
+    let finish!: (keys: string[]) => void;
+    existingObjectsMock.mockResolvedValueOnce(["photos/f.csv"])
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const user = await submit(["f.csv"]);
+    await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    await act(async () => useAppStore.getState().setPrefix("somewhere-else/"));
+    await act(async () => useAppStore.getState().setPrefix(""));
+    await act(async () => finish([]));
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+    expect(screen.getByText(/Source changed/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Keep both" })).toBeDisabled();
   });
 
   it("skips the whole conflicting folder and retains its sources", async () => {
@@ -405,6 +502,41 @@ it("guards the same storage under another saved profile", async () => {
   await user.click(button);
   expect(existingObjectsMock).not.toHaveBeenCalled();
   expect(enqueueMoveMock).not.toHaveBeenCalled();
+});
+
+it("blocks equivalent endpoints with different host case, default ports and trailing slashes", async () => {
+  const user = userEvent.setup();
+  const [profile] = useAppStore.getState().connections;
+  useAppStore.setState({ connections: [
+    { ...profile, provider: "custom", endpoint: "https://STORAGE.example:443/tenant/" },
+    { ...profile, provider: "custom", id: "c2", endpoint: "https://storage.example/tenant" },
+  ] });
+  renderModal({ mode: "move" });
+  await screen.findByTestId("copy-tree-row-photos/");
+  await user.selectOptions(screen.getAllByRole("combobox")[0], "c2");
+  const button = screen.getByTestId("copy-confirm-button");
+  await waitFor(() => expect(button).toBeEnabled());
+  await user.click(button);
+  expect(existingObjectsMock).not.toHaveBeenCalled();
+  expect(enqueueMoveMock).not.toHaveBeenCalled();
+});
+
+it("invalidates a pending move when a refreshed listing shows a new source ETag", async () => {
+  const user = userEvent.setup();
+  let finish!: (value: string[]) => void;
+  existingObjectsMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const props = {
+    open: true, onClose: () => {}, srcConnectionId: "c1", srcBucket: "src-bucket",
+    keys: ["report.pdf"], mode: "move" as const,
+  };
+  const modal = renderModal({ ...props, sourceEtags: new Map([["report.pdf", "old"]]) });
+  await user.click(await screen.findByTestId("copy-tree-row-photos/"));
+  await user.click(screen.getByTestId("copy-confirm-button"));
+  await waitFor(() => expect(existingObjectsMock).toHaveBeenCalledTimes(1));
+  modal.rerender(<CopyToModal {...props} sourceEtags={new Map([["report.pdf", "new"]])} />);
+  await act(async () => finish([]));
+  expect(enqueueMoveMock).not.toHaveBeenCalled();
+  expect(screen.getByTestId("copy-confirm-button")).toBeDisabled();
 });
 
 it("stops the entire batch if two source listings map to the same output", async () => {

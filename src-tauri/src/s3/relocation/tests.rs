@@ -128,6 +128,14 @@ fn head(route: &'static str, tag: &'static str) -> Step {
     result
 }
 
+fn empty_target(route: &'static str) -> Step {
+    step(
+        route,
+        200,
+        "<ListBucketResult><KeyCount>0</KeyCount></ListBucketResult>",
+    )
+}
+
 fn listing() -> Step {
     step(
         "GET /source/",
@@ -164,6 +172,7 @@ fn copy(route: &'static str, source: &'static str, tag: &'static str) -> Step {
 fn through_first_copy() -> Vec<Step> {
     vec![
         listing(),
+        empty_target("GET /source/"),
         step("HEAD /source/new/a", 404, ""),
         head("HEAD /source/old/a", "\"src\""),
         step("HEAD /source/new/b", 404, ""),
@@ -212,6 +221,7 @@ async fn rename_deletes_only_original_manifest_keys_with_exact_conditions() {
 async fn source_changed_since_listing_prevents_any_copy() {
     let err = rename(vec![
         listing(),
+        empty_target("GET /source/"),
         step("HEAD /source/new/a", 404, ""),
         head("HEAD /source/old/a", "\"changed\""),
     ])
@@ -224,6 +234,7 @@ async fn source_changed_since_listing_prevents_any_copy() {
 async fn existing_second_destination_prevents_any_copy() {
     let err = rename(vec![
         listing(),
+        empty_target("GET /source/"),
         step("HEAD /source/new/a", 404, ""),
         head("HEAD /source/old/a", "\"src\""),
         head("HEAD /source/new/b", "\"existing\""),
@@ -283,6 +294,7 @@ fn move_steps() -> Vec<Step> {
     put.payload = Some(b"data");
     put.response.headers_mut().insert("etag", "\"dst\"");
     vec![
+        empty_target("GET /dest/"),
         step("HEAD /dest/new/a", 404, ""),
         head("HEAD /source/old/a", "\"src\""),
         get,
@@ -352,7 +364,10 @@ async fn cancelling_at_each_request_stops_all_subsequent_io() {
         assert!(task.await.unwrap_err().is_cancelled());
         let summary = stats.interrupted().unwrap();
         assert!(summary.contains("Removed 0 originals"));
-        assert_eq!(summary.contains("in flight"), index == 7);
+        assert_eq!(
+            summary.contains("in flight"),
+            index + 1 == move_steps().len()
+        );
         s3.assert_finished();
     }
 }
@@ -468,5 +483,40 @@ async fn identical_etag_on_a_new_version_stops_cleanup() {
         .insert("x-amz-version-id", "replacement");
     steps.extend([head("HEAD /source/new/a", "\"dst\""), replacement]);
     let err = rename(steps).await.unwrap_err();
+    assert!(err.to_string().contains("Source changed"));
+}
+
+#[tokio::test]
+async fn implicit_destination_with_unrelated_contents_prevents_a_folder_merge() {
+    let err = rename(vec![
+        listing(),
+        step(
+            "GET /source/",
+            200,
+            "<ListBucketResult><Contents><Key>new/other</Key></Contents></ListBucketResult>",
+        ),
+    ])
+    .await
+    .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("Destination folder already exists: new/"));
+}
+
+#[tokio::test]
+async fn implicit_folder_rename_pins_missing_listing_etags_before_preflight() {
+    let err = rename(vec![
+        step(
+            "GET /source/",
+            200,
+            "<ListBucketResult><Contents><Key>old/a</Key></Contents></ListBucketResult>",
+        ),
+        head("HEAD /source/old/a", "\"initial\""),
+        empty_target("GET /source/"),
+        step("HEAD /source/new/a", 404, ""),
+        head("HEAD /source/old/a", "\"changed\""),
+    ])
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("Source changed"));
 }

@@ -200,6 +200,7 @@ pub async fn existing_objects(
     connection_id: String,
     bucket: String,
     keys: Vec<String>,
+    folders: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<String>> {
     use futures::stream::{self, StreamExt, TryStreamExt};
@@ -207,9 +208,16 @@ pub async fn existing_objects(
     let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
     let client = &client;
     let bucket = &bucket;
-    stream::iter(keys)
-        .map(|key| async move {
-            client.object_exists(bucket, &key).await.map(|found| (key, found))
+    let checks = folders.into_iter().map(|prefix| (prefix, true))
+        .chain(keys.into_iter().map(|key| (key, false)));
+    stream::iter(checks)
+        .map(|(key, folder)| async move {
+            let result = if folder {
+                client.folder_exists(bucket, &key).await
+            } else {
+                client.object_exists(bucket, &key).await
+            };
+            result.map(|found| (key, found))
         })
         .buffer_unordered(8)
         .try_filter_map(|(key, found)| async move { Ok(found.then_some(key)) })

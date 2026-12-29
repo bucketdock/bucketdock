@@ -66,7 +66,7 @@ pub(super) fn validate_rename_prefix(old: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_plan(items: &[ObjectTransfer], same_bucket: bool) -> Result<()> {
+fn validate_plan(items: &[ObjectTransfer], same_bucket: bool) -> Result<HashSet<&str>> {
     if items.is_empty() {
         return Err(Error::Other("No objects to transfer".into()));
     }
@@ -117,7 +117,7 @@ fn validate_plan(items: &[ObjectTransfer], same_bucket: bool) -> Result<()> {
             "The destination would overwrite a source object".into(),
         ));
     }
-    Ok(())
+    Ok(target_folders)
 }
 
 pub(super) fn etag(value: Option<&str>) -> Result<&str> {
@@ -166,6 +166,26 @@ fn copy_upload_scaled(total: u64, uploaded: u64) -> u64 {
 }
 
 impl S3Client {
+    /// S3 can contain a folder without any marker at its exact key.
+    pub async fn folder_exists(&self, bucket: &str, prefix: &str) -> Result<bool> {
+        if !prefix.ends_with('/') {
+            return Err(Error::Other("Invalid folder prefix".into()));
+        }
+        let page = self
+            .client
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(prefix)
+            .max_keys(1)
+            .send()
+            .await
+            .map_err(fmt_sdk_err)?;
+        Ok(!page.contents().is_empty()
+            || !page.common_prefixes().is_empty()
+            || page.is_truncated().unwrap_or(false)
+            || page.key_count().unwrap_or(0) > 0)
+    }
+
     pub async fn object_exists(&self, bucket: &str, key: &str) -> Result<bool> {
         match self
             .client
@@ -215,10 +235,15 @@ impl S3Client {
                 .key
                 .strip_prefix(old)
                 .ok_or_else(|| Error::Other("Unexpected key outside the source folder".into()))?;
+            let expected = if etag(object.etag.as_deref()).is_ok() {
+                object.etag
+            } else {
+                self.get_object_metadata(bucket, &object.key).await?.etag
+            };
             items.push(ObjectTransfer {
                 dst_key: format!("{new}{suffix}"),
                 src_key: object.key,
-                etag: object.etag,
+                etag: expected,
                 source_folder: Some(old.into()),
             });
         }
@@ -300,7 +325,7 @@ impl S3Client {
         same_bucket: bool,
         mut progress: impl FnMut(u64, u64) + Send,
     ) -> Result<u64> {
-        validate_plan(&items, same_bucket)?;
+        let target_folders = validate_plan(&items, same_bucket)?;
         if !matches!(mode, TransferMode::Copy) {
             for item in &items {
                 etag(item.etag.as_deref())?;
@@ -308,6 +333,18 @@ impl S3Client {
         }
         if let TransferMode::Move(stats) = mode {
             stats.planned.store(items.len(), Ordering::Relaxed);
+        }
+        // The picker checks the entire selection. Moves and renames also
+        // carry the full folder manifest, so recheck before the first write.
+        // Copies run per file and can legitimately see earlier siblings.
+        if !matches!(mode, TransferMode::Copy) {
+            for prefix in target_folders {
+                if dest.folder_exists(dest_bucket, prefix).await? {
+                    return Err(Error::Other(format!(
+                        "Destination folder already exists: {prefix}"
+                    )));
+                }
+            }
         }
         let mut plan = Vec::with_capacity(items.len());
         let mut total = 0;

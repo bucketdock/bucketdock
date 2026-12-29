@@ -339,8 +339,9 @@ export function existingObjects(
   connectionId: string,
   bucket: string,
   keys: string[],
+  folders: string[] = [],
 ): Promise<string[]> {
-  return call("existing_objects", { connectionId, bucket, keys });
+  return call("existing_objects", { connectionId, bucket, keys, folders });
 }
 
 export function transferObjectsTracked(

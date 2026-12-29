@@ -26,7 +26,7 @@ import {
   createFolder,
   type BucketInfo,
 } from "@/lib/tauri";
-import { targetKey, type CopyTarget } from "@/lib/copy-targets";
+import { endpointIdentity, targetKey, type CopyTarget } from "@/lib/copy-targets";
 import { checkedObjects, planTransfer, resolveConflicts, type TransferGroup } from "@/lib/transfer-plan";
 
 export interface CopyToModalProps {
@@ -77,7 +77,7 @@ function CopySession({
   const connections = useAppStore((s) => s.connections);
   const enqueueCopy = useTransfersStore((s) => s.enqueueCopy);
   const enqueueMove = useTransfersStore((s) => s.enqueueMove);
-  const srcPrefix = useAppStore((s) => s.prefix);
+  const [srcPrefix] = React.useState(() => useAppStore.getState().prefix);
 
   const [dstConnId, setDstConnId] = React.useState<string>(srcConnectionId);
   const [dstBuckets, setDstBuckets] = React.useState<BucketInfo[] | null>(null);
@@ -91,8 +91,18 @@ function CopySession({
   const generation = React.useRef(0);
   const requests = React.useRef(new Map<string, symbol>());
   const [profiles] = React.useState(connections);
-  const [snapshot] = React.useState(sourceEtags);
+  const [snapshot] = React.useState(() =>
+    new Map(keys.map((key) => [key, sourceEtags?.get(key)])),
+  );
   const profilesCurrent = profiles === connections;
+  const locationCurrent = useAppStore((s) => s.prefix === srcPrefix &&
+    s.selectedConnectionId === srcConnectionId && s.selectedBucket === srcBucket);
+  const sourceCurrent = locationCurrent && keys.every((key) =>
+    key.endsWith("/") || sourceEtags?.get(key) === snapshot.get(key));
+  // Returning to a previous location or ETag must not reactivate an old plan.
+  const [revoked, setRevoked] = React.useState(false);
+  if (!revoked && (!profilesCurrent || !sourceCurrent)) setRevoked(true);
+  const current = !revoked && profilesCurrent && sourceCurrent;
   const [bucketError, setBucketError] = React.useState(false);
   const [attempt, setAttempt] = React.useState(0);
   const [loadingBuckets, setLoadingBuckets] = React.useState(true);
@@ -109,7 +119,7 @@ function CopySession({
 
   const busy = expanding || creatingFolder;
   const node = tree[selectedPrefix];
-  const ready = profilesCurrent && !!dstBucket &&
+  const ready = current && !!dstBucket &&
     !!dstBuckets?.some((b) => b.name === dstBucket) &&
     !!node && node.children !== null && !node.loading && !node.error;
 
@@ -121,7 +131,7 @@ function CopySession({
   React.useLayoutEffect(() => {
     const invalidate = () => { generation.current++; };
     return invalidate;
-  }, []);
+  }, [current]);
 
   function resetDestination(bucket: string) {
     generation.current++;
@@ -135,7 +145,7 @@ function CopySession({
   }
 
   React.useEffect(() => {
-    if (!dstConnId || !profilesCurrent) return;
+    if (!dstConnId || !current) return;
     let cancelled = false;
     listBuckets(dstConnId)
       .then((list) => {
@@ -153,7 +163,7 @@ function CopySession({
         if (!cancelled) setLoadingBuckets(false);
       });
     return () => { cancelled = true; };
-  }, [dstConnId, srcBucket, attempt, profilesCurrent]);
+  }, [dstConnId, srcBucket, attempt, current]);
 
   const loadChildren = React.useCallback(
     async (prefix: string) => {
@@ -194,9 +204,9 @@ function CopySession({
   );
 
   React.useEffect(() => {
-    if (!dstBucket || !profilesCurrent) return;
+    if (!dstBucket || !current) return;
     void loadChildren("");
-  }, [dstBucket, loadChildren, profilesCurrent]);
+  }, [dstBucket, loadChildren, current]);
 
   function selectDestination(prefix: string) {
     if (busy) return;
@@ -252,9 +262,9 @@ function CopySession({
       setConflicts(null);
       await loadChildren(fullPrefix);
     } catch (err) {
-      toast.error(
-        `Failed to create folder: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      if (session === generation.current) {
+        toast.error(`Failed to create folder: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
       setCreatingFolder(false);
     }
@@ -262,8 +272,7 @@ function CopySession({
 
   const src = connections.find((c) => c.id === srcConnectionId);
   const dst = connections.find((c) => c.id === dstConnId);
-  const alias = src && dst &&
-    src.endpoint?.replace(/\/+$/, "") === dst.endpoint?.replace(/\/+$/, "");
+  const alias = src && dst && endpointIdentity(src.endpoint) === endpointIdentity(dst.endpoint);
   const target: CopyTarget = {
     srcConnectionId, srcBucket, srcPrefix, selectedKeys: keys,
     dstConnectionId: alias ? srcConnectionId : dstConnId,
@@ -283,19 +292,23 @@ function CopySession({
     try {
       const original = choice && conflicts
         ? conflicts.groups
-        : await planTransfer(target, active, snapshot);
+        : await planTransfer(target, active, snapshot, mode);
       if (!active()) return;
       const taken = new Set(conflicts?.existing);
       let groups = original;
       for (let attempt = 0; ; attempt++) {
-        if (choice) groups = resolveConflicts(original, taken, choice);
+        if (choice) groups = resolveConflicts(original, taken, choice, target);
         const objects = checkedObjects(target, groups);
         if (!objects.length) {
           toast.error("All items skipped. No changes were made.");
           setConflicts(null);
           return;
         }
-        const occupied = await existingObjects(dstConnId, dstBucket, objects.map((o) => o.dstKey));
+        const outputKeys = objects.map((o) => o.dstKey);
+        const folders = groups.map((group) => group.target).filter((key) => key.endsWith("/"));
+        const occupied = folders.length
+          ? await existingObjects(dstConnId, dstBucket, outputKeys, folders)
+          : await existingObjects(dstConnId, dstBucket, outputKeys);
         if (!active()) return;
         if (!occupied.length) break;
         for (const key of occupied) taken.add(key);
@@ -550,7 +563,7 @@ function CopySession({
             <Label>Connection</Label>
             <Select
               value={dstConnId}
-              disabled={busy || !profilesCurrent}
+              disabled={busy || !current}
               onChange={(e) => {
                 resetDestination("");
                 setDstBuckets(null);
@@ -571,7 +584,7 @@ function CopySession({
             <Select
               value={dstBucket}
               onChange={(e) => resetDestination(e.target.value)}
-              disabled={busy || !profilesCurrent || loadingBuckets || !dstBuckets?.length}
+              disabled={busy || !current || loadingBuckets || !dstBuckets?.length}
             >
               {loadingBuckets && <option>Loading…</option>}
               {!loadingBuckets && dstBuckets?.length === 0 && (
@@ -651,6 +664,8 @@ function CopySession({
           >
             {!profilesCurrent ? (
               <li className="p-3 text-xs">Connections changed. Reopen this dialog to continue.</li>
+            ) : !current ? (
+              <li className="p-3 text-xs">Source changed. Reopen this dialog to continue.</li>
             ) : bucketError ? (
               <li className="p-3 text-xs">
                 Could not load buckets.{" "}
@@ -677,14 +692,15 @@ function CopySession({
           </span>
         </div>
 
-        {ready && preview && (
+        {ready && preview && !conflicts && (
           <p className="text-xs break-all">Final path <code>{dstBucket}/{preview}</code></p>
         )}
         {keys.length > 1 && <p className="text-xs">Keep folders · Paths are relative to the current folder.</p>}
-        {conflicts && (
+        {current && conflicts && (
           <p role="alert" className="text-xs break-words">
-            “{[...conflicts.existing][0]}” already exists. Keep both adds a number
-            to the name. Skip leaves the entire conflicting item at its source.
+            “{[...conflicts.existing][0]}” already exists. Keep both numbers each
+            conflicting name. Skip leaves every conflicting file or folder at its source,
+            including the entire contents of a skipped folder.
           </p>
         )}
         <div className="flex justify-end gap-2 mt-2">

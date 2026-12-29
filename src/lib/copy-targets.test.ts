@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  endpointIdentity,
   normalizeDstPrefix,
   selfCopyReason,
   browseUp,
@@ -8,6 +9,17 @@ import {
   browseBreadcrumbs,
   type CopyTarget,
 } from "./copy-targets";
+
+describe("endpointIdentity", () => {
+  it("normalizes the host, default port and trailing slashes only", () => {
+    const endpoint = endpointIdentity("https://STORAGE.example.:443/Account///");
+    expect(endpoint).toBe(endpointIdentity("https://storage.example/Account"));
+    expect(endpoint).not.toBe(endpointIdentity("https://storage.example/account"));
+    expect(endpoint).not.toBe(endpointIdentity("https://storage.example:9000/Account"));
+    expect(endpoint).not.toBe(endpointIdentity("http://storage.example/Account"));
+    expect(endpointIdentity("")).toBe(endpointIdentity(null));
+  });
+});
 
 const baseSelf: CopyTarget = {
   srcConnectionId: "c",

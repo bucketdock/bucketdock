@@ -32,6 +32,13 @@ describe("delete / mutate commands target the correct backend", () => {
     });
   });
 
+  it("checks implicit folders as well as exact destinations", async () => {
+    await tauri.existingObjects("c1", "bucket", ["folder/file"], ["folder/"]);
+    expect(invokeMock).toHaveBeenCalledWith("existing_objects", {
+      connectionId: "c1", bucket: "bucket", keys: ["folder/file"], folders: ["folder/"],
+    });
+  });
+
   it("createFolder targets create_folder", async () => {
     await tauri.createFolder("conn", "b", "new/");
     expect(invokeMock).toHaveBeenCalledWith("create_folder", {

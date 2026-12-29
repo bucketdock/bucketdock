@@ -1,5 +1,5 @@
 import { selfCopyReason, targetKey, numberedName, type CopyTarget } from "./copy-targets";
-import { listKeysUnder, type ObjectTransfer } from "./tauri";
+import { getObjectMetadata, listKeysUnder, type ObjectTransfer } from "./tauri";
 
 export interface TransferGroup {
   source: string;
@@ -32,10 +32,16 @@ export function checkedObjects(t: CopyTarget, groups: TransferGroup[]) {
   return objects;
 }
 
+function usableEtag(value?: string | null) {
+  const etag = value?.trim().replace(/^"+|"+$/g, "").trim();
+  return etag && etag !== "*" ? etag : null;
+}
+
 export async function planTransfer(
   t: CopyTarget,
   active: () => boolean,
-  sourceEtags?: ReadonlyMap<string, string | null>,
+  sourceEtags?: ReadonlyMap<string, string | null | undefined>,
+  mode: "copy" | "move" = "copy",
 ) {
   const reason = selfCopyReason(t);
   if (reason) throw new Error(reason);
@@ -49,16 +55,24 @@ export async function planTransfer(
     if (!entries.length) {
       throw new Error(`The folder “${source}” contains no objects. Refresh the selection.`);
     }
-    const objects = entries.map(({ key, etag }) => {
+    const objects: ObjectTransfer[] = [];
+    for (const { key, etag } of entries) {
       if (!key.startsWith(source)) throw new Error("Unexpected object outside the selected folder.");
+      let expected = usableEtag(etag);
+      if (!expected && mode === "move") {
+        const metadata = await getObjectMetadata(t.srcConnectionId, t.srcBucket, key);
+        if (!active()) return [];
+        expected = usableEtag(metadata.etag);
+        if (!expected) throw new Error(`Cannot verify “${key}”. The provider returned no ETag.`);
+      }
       // Folder markers, including empty nested folders, are real objects.
-      return {
+      objects.push({
         srcKey: key,
         dstKey: target + key.slice(source.length),
-        etag,
+        etag: expected,
         sourceFolder: source.endsWith("/") ? source : undefined,
-      };
-    });
+      });
+    }
     groups.push({ source, target, objects });
   }
   return groups;
@@ -70,26 +84,37 @@ export function resolveConflicts(
   groups: TransferGroup[],
   existing: Set<string>,
   choice: "skip" | "keep",
+  t: CopyTarget,
 ): TransferGroup[] {
-  const reserved = new Set(groups.flatMap((g) => g.objects.map((o) => o.dstKey)));
+  // Reserve implicit folders too. A numbered folder must never merge with
+  // a different group, even when their children have unrelated names.
+  const reserved = new Set<string>();
+  function reserve(key: string) {
+    reserved.add(key);
+    for (let i = key.indexOf("/"); i >= 0; i = key.indexOf("/", i + 1)) {
+      reserved.add(key.slice(0, i + 1));
+    }
+  }
+  for (const group of groups) reserve(group.target);
+  for (const key of existing) reserve(key);
+  if (t.srcConnectionId === t.dstConnectionId && t.srcBucket === t.dstBucket) {
+    for (const key of t.selectedKeys) reserve(key);
+  }
   const result: TransferGroup[] = [];
   for (const group of groups) {
-    if (!group.objects.some((o) => existing.has(o.dstKey))) {
+    if (!existing.has(group.target) && !group.objects.some((o) => existing.has(o.dstKey))) {
       result.push(group);
       continue;
     }
     if (choice === "skip") continue;
     let n = 2;
-    for (;;) {
-      const target = numberedName(group.target, n++);
-      const objects = group.objects.map((o) => ({
-        ...o, dstKey: target + o.dstKey.slice(group.target.length),
-      }));
-      if (objects.some((o) => reserved.has(o.dstKey) || existing.has(o.dstKey))) continue;
-      for (const o of objects) reserved.add(o.dstKey);
-      result.push({ ...group, target, objects });
-      break;
-    }
+    let target = numberedName(group.target, n);
+    while (reserved.has(target)) target = numberedName(group.target, ++n);
+    reserve(target);
+    const objects = group.objects.map((o) => ({
+      ...o, dstKey: target + o.dstKey.slice(group.target.length),
+    }));
+    result.push({ ...group, target, objects });
   }
   return result;
 }

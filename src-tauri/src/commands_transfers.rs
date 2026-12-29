@@ -239,8 +239,8 @@ pub async fn transfer_objects_tracked(
             };
             let same_bucket = src_bucket == dst_bucket
                 && (src_connection_id == dst_connection_id
-                    || src.endpoint.as_deref().map(|ep| ep.trim_end_matches('/'))
-                        == dst.endpoint.as_deref().map(|ep| ep.trim_end_matches('/')));
+                    || endpoint_identity(src.endpoint.as_deref())
+                        == endpoint_identity(dst.endpoint.as_deref()));
             // A folder copy may enqueue thousands of files. Bound concurrent
             // temporary files and multipart buffers across all destinations.
             static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -313,4 +313,35 @@ pub async fn delete_tracked(
         },
     )
     .await
+}
+
+/// Match the destination picker's alias check, including default ports and
+/// DNS names with a trailing dot. Base paths stay case-sensitive.
+fn endpoint_identity(endpoint: Option<&str>) -> String {
+    let raw = endpoint.unwrap_or_default().trim();
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return raw.trim_end_matches('/').to_owned();
+    };
+    if let Some(host) = parsed.domain().and_then(|host| host.strip_suffix('.')) {
+        let host = host.to_owned();
+        let _ = parsed.set_host(Some(&host));
+    }
+    format!(
+        "{}{}",
+        parsed.origin().ascii_serialization(),
+        parsed.path().trim_end_matches('/')
+    )
+}
+
+#[test]
+fn profiles_can_alias_storage_despite_different_endpoint_strings() {
+    assert_eq!(endpoint_identity(None), endpoint_identity(Some("   ")));
+    assert_eq!(
+        endpoint_identity(Some("https://STORE.invalid.:443/path///")),
+        endpoint_identity(Some("https://store.invalid/path"))
+    );
+    assert_ne!(
+        endpoint_identity(Some("https://store.invalid/PATH")),
+        endpoint_identity(Some("https://store.invalid/path"))
+    );
 }
