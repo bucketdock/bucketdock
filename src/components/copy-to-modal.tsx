@@ -36,11 +36,6 @@ export interface CopyToModalProps {
   srcBucket: string;
   /** Object keys to copy. Folders (keys ending in '/') are expanded recursively. */
   keys: string[];
-  /**
-   * `copy` enqueues a copy per file and leaves the source intact.
-   * `move` does the same and then deletes each source whose copy succeeded
-   * (the deletion is performed by the transfers store, not here).
-   */
   mode?: "copy" | "move";
   /** Fired right after the queue has been populated, so the caller can
    *  refresh its view. Move-completion deletes happen asynchronously. */
@@ -55,21 +50,19 @@ interface TreeNode {
   expanded: boolean;
 }
 
-/**
- * Bucket-to-bucket (or same-bucket) copy / move modal.
- *
- * The destination is picked from a folder tree: every folder has a
- * disclosure triangle that expands its children inline (matching the main
- * object browser), and clicking a row *selects* that folder as the
- * destination. A "New Folder" button creates a sub-folder under the
- * currently selected destination so the user can carve out a fresh
- * target without leaving the modal.
- *
- * Move semantics: source files are deleted only after their individual
- * copy succeeds (delegated to the transfers store), so a partial /
- * cancelled / failed copy never destroys the original.
- */
-export default function CopyToModal({
+function emptyTree(): Record<string, TreeNode> {
+  return {
+    "": { prefix: "", children: null, loading: false, error: null, expanded: true },
+  };
+}
+
+export default function CopyToModal(props: CopyToModalProps) {
+  if (!props.open) return null;
+  const { srcConnectionId, srcBucket, keys, mode } = props;
+  return <CopySession key={JSON.stringify([srcConnectionId, srcBucket, keys, mode])} {...props} />;
+}
+
+function CopySession({
   open,
   onClose,
   srcConnectionId,
@@ -85,18 +78,16 @@ export default function CopyToModal({
 
   const [dstConnId, setDstConnId] = React.useState<string>(srcConnectionId);
   const [dstBuckets, setDstBuckets] = React.useState<BucketInfo[] | null>(null);
-  const [dstBucket, setDstBucket] = React.useState<string>(srcBucket);
-  const [selectedPrefix, setSelectedPrefix] = React.useState<string>("");
-  const [tree, setTree] = React.useState<Record<string, TreeNode>>({
-    "": {
-      prefix: "",
-      children: null,
-      loading: false,
-      error: null,
-      expanded: true,
-    },
-  });
-  const [loadingBuckets, setLoadingBuckets] = React.useState(false);
+  const [dstBucket, setDstBucket] = React.useState("");
+  const [selectedPrefix, setSelectedPrefix] = React.useState("");
+  const [tree, setTree] = React.useState(emptyTree);
+  const generation = React.useRef(0);
+  const requests = React.useRef(new Map<string, symbol>());
+  const [profiles] = React.useState(connections);
+  const profilesCurrent = profiles === connections;
+  const [bucketError, setBucketError] = React.useState(false);
+  const [attempt, setAttempt] = React.useState(0);
+  const [loadingBuckets, setLoadingBuckets] = React.useState(true);
   const [expanding, setExpanding] = React.useState(false);
   const [creatingFolder, setCreatingFolder] = React.useState(false);
   const [newFolderName, setNewFolderName] = React.useState("");
@@ -108,73 +99,60 @@ export default function CopyToModal({
   // matches nothing.
   const [treeFilter, setTreeFilter] = React.useState("");
 
-  React.useEffect(() => {
-    if (!open) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- intentional reset when modal (re)opens with new src context
-    setDstConnId(srcConnectionId);
-    setDstBucket(srcBucket);
-    setSelectedPrefix("");
-    setTree({
-      "": {
-        prefix: "",
-        children: null,
-        loading: false,
-        error: null,
-        expanded: true,
-      },
-    });
-    setShowNewFolderInput(false);
-    setNewFolderName("");
+  const busy = expanding || creatingFolder;
+  const node = tree[selectedPrefix];
+  const ready = profilesCurrent && !!dstBucket &&
+    !!dstBuckets?.some((b) => b.name === dstBucket) &&
+    !!node && node.children !== null && !node.loading && !node.error;
+
+  function close() {
+    generation.current++;
+    onClose();
+  }
+
+  React.useLayoutEffect(() => {
+    const invalidate = () => { generation.current++; };
+    return invalidate;
+  }, []);
+
+  function resetDestination(bucket: string) {
+    generation.current++;
+    setDstBucket(bucket);
+    setTree(emptyTree());
     setTreeFilter("");
-  }, [open, srcConnectionId, srcBucket]);
+    setSelectedPrefix("");
+    setNewFolderName("");
+    setShowNewFolderInput(false);
+  }
 
   React.useEffect(() => {
-    if (!open || !dstConnId) return;
+    if (!dstConnId || !profilesCurrent) return;
     let cancelled = false;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- syncing async fetch state
-    setLoadingBuckets(true);
-    setDstBuckets(null);
     listBuckets(dstConnId)
       .then((list) => {
         if (cancelled) return;
         setDstBuckets(list);
-        if (list.length > 0 && !list.find((b) => b.name === dstBucket)) {
-          setDstBucket(list[0].name);
-        }
+        setDstBucket(list.find((b) => b.name === srcBucket)?.name ?? list[0]?.name ?? "");
       })
       .catch((err) => {
         if (cancelled) return;
-        toast.error(
-          `Failed to load buckets: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        setBucketError(true);
         setDstBuckets([]);
+        toast.error(`Failed to load buckets: ${String(err)}`);
       })
       .finally(() => {
         if (!cancelled) setLoadingBuckets(false);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, dstConnId, dstBucket]);
-
-  // Reset the tree when the destination bucket / connection changes —
-  // listings from a previous destination are meaningless.
-  React.useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- intentional reset on destination change
-    setSelectedPrefix("");
-    setTree({
-      "": {
-        prefix: "",
-        children: null,
-        loading: false,
-        error: null,
-        expanded: true,
-      },
-    });
-  }, [dstBucket, dstConnId]);
+    return () => { cancelled = true; };
+  }, [dstConnId, srcBucket, attempt, profilesCurrent]);
 
   const loadChildren = React.useCallback(
     async (prefix: string) => {
+      const session = generation.current;
+      const request = Symbol();
+      requests.current.set(prefix, request);
+      const active = () => generation.current === session &&
+        requests.current.get(prefix) === request;
       setTree((t) => ({
         ...t,
         [prefix]: {
@@ -182,60 +160,44 @@ export default function CopyToModal({
           children: t[prefix]?.children ?? null,
           loading: true,
           error: null,
-          expanded: t[prefix]?.expanded ?? true,
+          expanded: t[prefix]?.expanded ?? false,
         },
       }));
       try {
         const page = await listObjects(dstConnId, dstBucket, prefix);
+        if (!active()) return false;
         setTree((t) => ({
           ...t,
-          [prefix]: {
-            ...(t[prefix] ?? {
-              prefix,
-              expanded: true,
-              children: null,
-              loading: false,
-              error: null,
-            }),
-            prefix,
-            children: page.folders,
-            loading: false,
-            error: null,
-          },
+          [prefix]: { ...t[prefix], children: page.folders, loading: false, error: null },
         }));
+        return true;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        if (!active()) return false;
+        const error = err instanceof Error ? err.message : String(err);
         setTree((t) => ({
           ...t,
-          [prefix]: {
-            ...(t[prefix] ?? {
-              prefix,
-              expanded: true,
-              children: null,
-              loading: false,
-              error: null,
-            }),
-            prefix,
-            loading: false,
-            error: msg,
-          },
+          [prefix]: { ...t[prefix], loading: false, error },
         }));
+        return false;
       }
     },
     [dstConnId, dstBucket],
   );
 
-  // Fetch the root listing once the modal is showing and we know the
-  // destination bucket.
   React.useEffect(() => {
-    if (!open || !dstConnId || !dstBucket) return;
-    const root = tree[""];
-    if (root && (root.children !== null || root.loading)) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- async fetch trigger
+    if (!dstBucket || !profilesCurrent) return;
     void loadChildren("");
-  }, [open, dstConnId, dstBucket, tree, loadChildren]);
+  }, [dstBucket, loadChildren, profilesCurrent]);
+
+  function selectDestination(prefix: string) {
+    if (busy) return;
+    setSelectedPrefix(prefix);
+    setShowNewFolderInput(false);
+    if (!tree[prefix]?.children && !tree[prefix]?.loading) void loadChildren(prefix);
+  }
 
   function toggleExpand(prefix: string) {
+    if (busy) return;
     const node = tree[prefix];
     const isExpanded = node?.expanded ?? false;
     if (!isExpanded && (node?.children == null || node?.error)) {
@@ -254,6 +216,8 @@ export default function CopyToModal({
   }
 
   async function handleCreateFolder() {
+    if (busy || !ready || profiles !== useAppStore.getState().connections) return;
+    const session = generation.current;
     const name = newFolderName.trim().replace(/^\/+|\/+$/g, "");
     if (!name) {
       setShowNewFolderInput(false);
@@ -264,6 +228,7 @@ export default function CopyToModal({
     const fullPrefix = parent + name + "/";
     try {
       await createFolder(dstConnId, dstBucket, fullPrefix);
+      if (session !== generation.current) return;
       toast.success(`Created "${name}"`);
       setShowNewFolderInput(false);
       setNewFolderName("");
@@ -271,24 +236,10 @@ export default function CopyToModal({
       // Refresh the parent listing so the new folder appears, expand the
       // parent, and select the freshly-created folder. Mirrors the
       // expectation: "I created it because I want to put my files there."
-      await loadChildren(parent);
-      setTree((t) => {
-        const p = t[parent];
-        return p
-          ? {
-              ...t,
-              [parent]: { ...p, expanded: true },
-              [fullPrefix]: {
-                prefix: fullPrefix,
-                children: [],
-                loading: false,
-                error: null,
-                expanded: false,
-              },
-            }
-          : t;
-      });
+      if (!(await loadChildren(parent)) || session !== generation.current) return;
+      setTree((t) => ({ ...t, [parent]: { ...t[parent], expanded: true } }));
       setSelectedPrefix(fullPrefix);
+      await loadChildren(fullPrefix);
     } catch (err) {
       toast.error(
         `Failed to create folder: ${err instanceof Error ? err.message : String(err)}`,
@@ -311,10 +262,11 @@ export default function CopyToModal({
   }
 
   async function handleConfirm() {
-    if (!dstConnId || !dstBucket) {
+    if (!ready || busy || !dstConnId || !dstBucket) {
       toast.error("Pick a destination bucket.");
       return;
     }
+    const session = generation.current;
     const reason = blockingReason();
     if (reason) {
       toast.error(reason);
@@ -357,6 +309,7 @@ export default function CopyToModal({
             srcBucket,
             folderKey,
           );
+          if (session !== generation.current) return;
           const folderName =
             folderKey.replace(/\/$/, "").split("/").pop() ?? "folder";
           const files: Extract<MoveBatchItem, { kind: "folder" }>["files"] = [];
@@ -416,6 +369,7 @@ export default function CopyToModal({
             srcBucket,
             folderKey,
           );
+          if (session !== generation.current) return;
           const folderName =
             folderKey.replace(/\/$/, "").split("/").pop() ?? "folder";
           for (const obj of objects) {
@@ -495,7 +449,7 @@ export default function CopyToModal({
               : "hover:bg-black/5 dark:hover:bg-white/5",
           )}
           style={{ paddingLeft: `${depth * 16 + 6}px` }}
-          onClick={() => setSelectedPrefix(prefix)}
+          onClick={() => selectDestination(prefix)}
           aria-selected={isSelected}
           data-testid={`copy-tree-row-${prefix || "__root__"}`}
         >
@@ -553,7 +507,7 @@ export default function CopyToModal({
               className="px-2 py-1 text-xs text-red-500"
               style={{ paddingLeft: `${(depth + 1) * 16 + 6}px` }}
             >
-              {node.error}
+              {node.error} <button type="button" onClick={() => void loadChildren(prefix)}>Retry</button>
             </div>
           </li>,
         );
@@ -662,7 +616,7 @@ export default function CopyToModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={close}
       title={`${verb} ${keys.length} item${keys.length !== 1 ? "s" : ""} to…`}
       className="max-w-lg"
     >
@@ -683,7 +637,14 @@ export default function CopyToModal({
             <Label>Connection</Label>
             <Select
               value={dstConnId}
-              onChange={(e) => setDstConnId(e.target.value)}
+              disabled={busy || !profilesCurrent}
+              onChange={(e) => {
+                resetDestination("");
+                setDstBuckets(null);
+                setBucketError(false);
+                setLoadingBuckets(true);
+                setDstConnId(e.target.value);
+              }}
             >
               {connections.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -696,8 +657,8 @@ export default function CopyToModal({
             <Label>Bucket</Label>
             <Select
               value={dstBucket}
-              onChange={(e) => setDstBucket(e.target.value)}
-              disabled={loadingBuckets || !dstBuckets}
+              onChange={(e) => resetDestination(e.target.value)}
+              disabled={busy || !profilesCurrent || loadingBuckets || !dstBuckets?.length}
             >
               {loadingBuckets && <option>Loading…</option>}
               {!loadingBuckets && dstBuckets?.length === 0 && (
@@ -764,7 +725,7 @@ export default function CopyToModal({
                   void loadChildren(selectedPrefix);
                 }
               }}
-              disabled={!dstBucket}
+              disabled={!ready || busy}
               data-testid="copy-create-folder-button"
             >
               <FolderPlus className="w-3.5 h-3.5" />
@@ -775,7 +736,18 @@ export default function CopyToModal({
             className="h-56 min-h-40 max-h-[55vh] resize-y overflow-auto py-1 pane-scroll"
             aria-label="Destination folder tree"
           >
-            {renderNode("", 0)}
+            {!profilesCurrent ? (
+              <li className="p-3 text-xs">Connections changed. Reopen this dialog to continue.</li>
+            ) : bucketError ? (
+              <li className="p-3 text-xs">
+                Could not load buckets.{" "}
+                <button type="button" onClick={() => {
+                  setBucketError(false);
+                  setLoadingBuckets(true);
+                  setAttempt((n) => n + 1);
+                }}>Retry</button>
+              </li>
+            ) : dstBucket ? renderNode("", 0) : null}
           </ul>
         </div>
 
@@ -787,22 +759,20 @@ export default function CopyToModal({
               className="font-mono text-neutral-900 dark:text-neutral-100"
               data-testid="copy-destination"
             >
-              {destinationLabel}
+              {dstBucket ? destinationLabel : "Choose a bucket"}
             </span>
           </span>
         </div>
 
         <div className="flex justify-end gap-2 mt-2">
-          <Button variant="secondary" onClick={onClose} disabled={expanding}>
-            Cancel
-          </Button>
-          <Button
-            onClick={handleConfirm}
-            disabled={keys.length === 0 || !dstBucket || expanding}
-            data-testid="copy-confirm-button"
-          >
-            {expanding ? "Queueing…" : verb}
-          </Button>
+          <Button variant="secondary" onClick={close}>Cancel</Button>
+            <Button
+              onClick={() => handleConfirm()}
+              disabled={keys.length === 0 || !ready || busy}
+              data-testid="copy-confirm-button"
+            >
+              {expanding ? "Checking…" : verb}
+            </Button>
         </div>
       </div>
     </Modal>

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 // ── Tauri command mocks ──────────────────────────────────────────────────────
@@ -282,5 +282,38 @@ describe("CopyToModal destination filter", () => {
       screen.getByTestId("copy-tree-row-photos/2024/"),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("copy-tree-row-docs/")).not.toBeInTheDocument();
+  });
+});
+
+describe("destination scoping", () => {
+  it.each(["empty", "error"])("clears the previous bucket when the next list is %s", async (result) => {
+    const user = userEvent.setup();
+    const [profile] = useAppStore.getState().connections;
+    useAppStore.setState({ connections: [profile, { ...profile, id: "c2" }] });
+    renderModal({ mode: "move" });
+    await screen.findByTestId("copy-tree-row-photos/");
+    if (result === "empty") listBucketsMock.mockResolvedValue([]);
+    else listBucketsMock.mockRejectedValue(new Error("Access denied"));
+    await user.selectOptions(screen.getAllByRole("combobox")[0], "c2");
+    expect(screen.getByTestId("copy-confirm-button")).toBeDisabled();
+    expect(screen.getByTestId("copy-create-folder-button")).toBeDisabled();
+    expect(screen.queryByTestId("copy-tree-row-photos/")).toBeNull();
+    expect(listObjectsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a stale listing after switching buckets and a failed destination", async () => {
+    const user = userEvent.setup();
+    let finish!: (value: { folders: string[] }) => void;
+    listObjectsMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockRejectedValueOnce(new Error("Access denied"));
+    renderModal();
+    await waitFor(() => expect(listObjectsMock).toHaveBeenCalledTimes(1));
+    await user.selectOptions(screen.getAllByRole("combobox")[1], "dst-bucket");
+    await screen.findByText("Access denied");
+    await act(async () => finish({ folders: ["stale/"] }));
+    expect(screen.queryByText("stale")).toBeNull();
+    expect(screen.getByTestId("copy-confirm-button")).toBeDisabled();
+    expect(screen.getByTestId("copy-create-folder-button")).toBeDisabled();
+    expect(listObjectsMock).toHaveBeenCalledTimes(2);
   });
 });
