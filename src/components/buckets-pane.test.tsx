@@ -3,16 +3,20 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BucketInfo, Connection } from "@/lib/tauri";
 
-const { listBucketsMock } = vi.hoisted(() => ({ listBucketsMock: vi.fn() }));
+const { listBucketsMock, listObjectsMock } = vi.hoisted(() => ({
+  listBucketsMock: vi.fn(), listObjectsMock: vi.fn(),
+}));
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 vi.mock("@/lib/tauri", async () => ({
   ...(await vi.importActual<typeof import("@/lib/tauri")>("@/lib/tauri")),
   listBuckets: listBucketsMock,
+  listObjects: listObjectsMock,
   isTauri: () => true,
 }));
 
 import BucketsPane from "./buckets-pane";
 import ConnectionsSidebar from "./connections-sidebar";
+import ObjectBrowser from "./object-browser";
 import { useAppStore } from "@/store/app-store";
 
 const connections: Connection[] = ["c1", "c2"].map((id) => ({
@@ -28,6 +32,8 @@ const connections: Connection[] = ["c1", "c2"].map((id) => ({
 beforeEach(() => {
   listBucketsMock.mockReset();
   listBucketsMock.mockResolvedValue([]);
+  listObjectsMock.mockReset();
+  listObjectsMock.mockResolvedValue({ files: [], folders: [] });
   window.localStorage.clear();
   useAppStore.setState({
     connections,
@@ -41,6 +47,36 @@ beforeEach(() => {
 });
 
 describe("BucketsPane", () => {
+  it("validates a persisted bucket and restores its prefix after retry without a sidebar", async () => {
+    useAppStore.setState({ selectedBucket: "saved", prefix: "images/" });
+    listBucketsMock.mockRejectedValueOnce(new Error("Temporary listing error"));
+    listBucketsMock.mockResolvedValueOnce([{ name: "saved", creation_date: null }]);
+    render(<ObjectBrowser />);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(listObjectsMock).not.toHaveBeenCalled();
+    await userEvent.setup().click(retry);
+    expect(await screen.findByText("This folder is empty")).toBeVisible();
+    expect(listObjectsMock).toHaveBeenCalledExactlyOnceWith("c1", "saved", "images/");
+  });
+
+  it("does not substitute another bucket when the restored one is absent", async () => {
+    useAppStore.setState({ selectedBucket: "removed", prefix: "old/" });
+    listBucketsMock.mockResolvedValueOnce([{ name: "other", creation_date: null }]);
+    render(<><ConnectionsSidebar /><ObjectBrowser /></>);
+    expect(await screen.findByTestId("sidebar-bucket-other")).toBeVisible();
+    expect(useAppStore.getState().selectedBucket).toBeNull();
+    expect(listObjectsMock).not.toHaveBeenCalled();
+  });
+
+  it("removes cached sidebar actions after a refresh fails", async () => {
+    useAppStore.setState({ buckets: { c1: [{ name: "stale", creation_date: null }] } });
+    listBucketsMock.mockRejectedValueOnce(new Error("Temporary listing error"));
+    render(<><ConnectionsSidebar /><BucketsPane connectionId="c1" /></>);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Refresh buckets" }));
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+    expect(screen.queryByTestId("sidebar-bucket-stale")).not.toBeInTheDocument();
+  });
+
   it("shares the sidebar request and never auto-selects a bucket under another connection", async () => {
     let finish!: (list: BucketInfo[]) => void;
     listBucketsMock.mockImplementationOnce(() => new Promise((resolve) => {

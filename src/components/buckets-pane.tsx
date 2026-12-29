@@ -5,7 +5,7 @@ import { HardDrive, RotateCw, Edit2 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 
 import { isTauri } from "@/lib/tauri";
-import { loadConnectionBuckets } from "@/lib/connection-buckets";
+import { loadConnectionBuckets, selectListedBucket } from "@/lib/connection-buckets";
 import { friendlyConnectionError } from "@/lib/connection-errors";
 import { useAppStore } from "@/store/app-store";
 import { Button } from "@/components/ui/button";
@@ -46,7 +46,6 @@ export default function BucketsPane({ connectionId }: BucketsPaneProps) {
 
 function ConnectionBuckets({ connectionId }: BucketsPaneProps) {
   const buckets = useAppStore((s) => s.buckets[connectionId]);
-  const selectBucket = useAppStore((s) => s.selectBucket);
   const connection = useAppStore((s) =>
     s.connections.find((c) => c.id === connectionId),
   );
@@ -170,7 +169,7 @@ function ConnectionBuckets({ connectionId }: BucketsPaneProps) {
             {(buckets ?? []).map((b) => (
               <button
                 key={b.name}
-                onClick={() => selectBucket(b.name)}
+                  onClick={() => connection && selectListedBucket(connection, b)}
                 className="group flex flex-col items-start gap-2 p-4 rounded-lg border border-black/10 dark:border-white/10 bg-white/60 dark:bg-neutral-900/60 hover:border-blue-500/50 hover:bg-blue-50/40 dark:hover:bg-blue-950/30 hover:shadow-sm transition-all text-left"
               >
                 <HardDrive className="w-6 h-6 text-blue-500 group-hover:text-blue-600" />

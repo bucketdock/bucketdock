@@ -40,13 +40,15 @@ interface AppStore {
   setBuckets: (connId: string, list: BucketInfo[]) => void;
 }
 
+const resetLocation = () => ({ selectedBucket: null, prefix: "", back: [], forward: [] });
+
 // A profile edit can replace the endpoint or credentials without changing
 // the connection ID. Never reuse bucket/selection state from the old profile.
 function invalidateConnection(state: AppStore, id: string) {
   const buckets = { ...state.buckets };
   delete buckets[id];
   if (state.selectedConnectionId !== id) return { buckets };
-  return { buckets, selectedBucket: null, prefix: "", back: [], forward: [] };
+  return { buckets, ...resetLocation() };
 }
 
 /**
@@ -83,10 +85,18 @@ export const useAppStore = create<AppStore>()(
       setConnections: (list) =>
         set((s) => {
           const id = s.selectedConnectionId;
-          if (id && !list.some((c) => c.id === id)) {
-            return { connections: list, ...invalidateConnection(s, id), selectedConnectionId: null };
+          const current = s.connections.find((c) => c.id === id);
+          const next = list.find((c) => c.id === id);
+          const buckets = { ...s.buckets };
+          for (const previous of s.connections) {
+            if (!list.includes(previous)) delete buckets[previous.id];
           }
-          return { connections: list };
+          // Keep the persisted location on initial hydration, but never carry
+          // it over when a subsequent load replaces or removes that profile.
+          if (id && (!next || (current && next !== current))) {
+            return { connections: list, buckets, ...resetLocation(), selectedConnectionId: next?.id ?? null };
+          }
+          return { connections: list, buckets };
         }),
 
       addConnectionLocal: (conn) =>
@@ -109,10 +119,7 @@ export const useAppStore = create<AppStore>()(
       selectConnection: (id) =>
         set({
           selectedConnectionId: id,
-          selectedBucket: null,
-          prefix: "",
-          back: [],
-          forward: [],
+          ...resetLocation(),
         }),
 
       selectBucket: (name) =>
@@ -164,7 +171,14 @@ export const useAppStore = create<AppStore>()(
         }),
 
       setBuckets: (connId, list) =>
-        set((s) => ({ buckets: { ...s.buckets, [connId]: list } })),
+        set((s) => {
+          const buckets = { ...s.buckets, [connId]: list };
+          if (s.selectedConnectionId === connId && s.selectedBucket &&
+              !list.some((bucket) => bucket.name === s.selectedBucket)) {
+            return { buckets, ...resetLocation() };
+          }
+          return { buckets };
+        }),
     }),
     {
       name: "bucketdock-app-store",

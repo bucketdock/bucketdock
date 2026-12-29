@@ -78,6 +78,19 @@ describe("useAppStore navigation", () => {
     expect(useAppStore.getState().buckets["c2"]).toHaveLength(1);
     expect(useAppStore.getState().buckets["c1"][0].name).toBe("a");
   });
+
+  it("drops a removed active bucket and its history, without reacting to another profile", () => {
+    const state = useAppStore.getState();
+    state.selectConnection("active");
+    state.selectBucket("old");
+    state.navigateInto("photos/");
+    state.setBuckets("other", []);
+    expect(useAppStore.getState().selectedBucket).toBe("old");
+    state.setBuckets("active", [{ name: "available", creation_date: null }]);
+    expect(useAppStore.getState()).toMatchObject({
+      selectedConnectionId: "active", selectedBucket: null, prefix: "", back: [], forward: [],
+    });
+  });
 });
 
 describe("useAppStore back/forward history", () => {
@@ -236,6 +249,18 @@ describe("useAppStore connection CRUD", () => {
       selectedConnectionId: "c1", selectedBucket: null, prefix: "", back: [], forward: [],
     });
     expect(useAppStore.getState().buckets).toEqual({ c2: [] });
+  });
+
+  it("does not reuse cached buckets after a profile list reload replaces a profile", () => {
+    const connection = { id: "c1", name: "First", ...base };
+    const state = useAppStore.getState();
+    state.setConnections([connection]);
+    state.selectConnection(connection.id);
+    state.setBuckets("c1", [{ name: "old", creation_date: null }]);
+    state.selectBucket("old");
+    state.setConnections([{ ...connection, bucket_filter: "new" }]);
+    expect(useAppStore.getState().buckets.c1).toBeUndefined();
+    expect(useAppStore.getState().selectedBucket).toBeNull();
   });
 
   it("removeConnectionLocal drops only the targeted id and clears selection if needed", () => {

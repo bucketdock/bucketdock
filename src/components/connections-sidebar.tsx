@@ -21,7 +21,7 @@ import {
   type ContextMenuItem,
 } from "@/components/ui/context-menu";
 import { useAppStore } from "@/store/app-store";
-import { loadConnectionBuckets } from "@/lib/connection-buckets";
+import { loadConnectionBuckets, selectListedBucket } from "@/lib/connection-buckets";
 import {
   isTauri,
   listBuckets,
@@ -77,14 +77,13 @@ export default function ConnectionsSidebar() {
 
   React.useEffect(() => {
     if (!selectedConnection || useAppStore.getState().buckets[selectedConnection.id]) return;
+    const autoSelect = !useAppStore.getState().selectedBucket;
     let active = true;
     loadConnectionBuckets(selectedConnection)
       .then((list) => {
         const state = useAppStore.getState();
-        if (active && list.length === 1 && !state.selectedBucket &&
-            state.selectedConnectionId === selectedConnection.id &&
-            state.connections.includes(selectedConnection)) {
-          state.selectBucket(list[0].name);
+        if (active && autoSelect && list.length === 1 && !state.selectedBucket) {
+          selectListedBucket(selectedConnection, list[0]);
         }
       })
       .catch(() => {
@@ -100,11 +99,6 @@ export default function ConnectionsSidebar() {
   function handleConnectionClick(id: string) {
     setFailedConnection(null);
     useAppStore.getState().selectConnection(id);
-  }
-
-  function handleBucketClick(name: string) {
-    useAppStore.getState().selectBucket(name);
-    useAppStore.getState().setPrefix("");
   }
 
   function handleContextMenu(e: React.MouseEvent, conn: Connection) {
@@ -252,7 +246,7 @@ export default function ConnectionsSidebar() {
                                 isOpen &&
                                   "bg-[#007AFF]/12 dark:bg-[#007AFF]/20 text-[#007AFF] font-medium",
                               )}
-                              onClick={() => handleBucketClick(b.name)}
+                              onClick={() => selectListedBucket(conn, b)}
                               aria-current={isOpen ? "page" : undefined}
                               data-testid={`sidebar-bucket-${b.name}`}
                             >

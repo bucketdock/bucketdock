@@ -16,7 +16,25 @@ export function loadConnectionBuckets(connection: Connection) {
       }
       return list;
     })
+    .catch((error) => {
+      // A failed refresh must not leave the sidebar's old rows actionable.
+      // Leave initial failures uncached so the pane can retry the request.
+      const state = useAppStore.getState();
+      if (state.connections.includes(connection) && state.buckets[connection.id]) {
+        state.setBuckets(connection.id, []);
+      }
+      throw error;
+    })
     .finally(() => pending.delete(connection));
   pending.set(connection, request);
   return request;
+}
+
+export function selectListedBucket(connection: Connection, bucket: BucketInfo) {
+  const state = useAppStore.getState();
+  if (state.selectedConnectionId === connection.id &&
+      state.connections.includes(connection) &&
+      state.buckets[connection.id]?.includes(bucket)) {
+    state.selectBucket(bucket.name);
+  }
 }
