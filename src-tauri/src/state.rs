@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
@@ -6,7 +7,8 @@ use crate::connections::{Connection, ConnectionInput, ConnectionStore};
 use crate::error::{Error, Result};
 
 pub struct AppState {
-    pub connections: Mutex<HashMap<String, Connection>>,
+    pub connections: Mutex<HashMap<String, Arc<Connection>>>,
+    pub pending_moves: Mutex<HashMap<String, crate::commands_transfers::PendingMove>>,
     /// In-flight transfers keyed by transfer id. Used by the transfer queue
     /// to cancel running uploads/downloads/copies.
     pub transfers: Mutex<HashMap<String, AbortHandle>>,
@@ -27,10 +29,14 @@ impl AppState {
                            permissions in Application Support/BucketDock, then reopen the app.";
             (Vec::new(), Some(message))
         });
-        let connections = list.into_iter().map(|c| (c.id.clone(), c)).collect();
+        let connections = list
+            .into_iter()
+            .map(|c| (c.id.clone(), Arc::new(c)))
+            .collect();
         let state = Self {
             connections: Mutex::new(connections),
             transfers: Mutex::new(HashMap::new()),
+            pending_moves: Mutex::default(),
         };
         (state, warning)
     }
@@ -44,7 +50,7 @@ impl AppState {
     ) -> Result<Connection> {
         let mut connections = self.connections.lock().await;
         let conn = ConnectionStore::open()?.save(id, input)?;
-        connections.insert(conn.id.clone(), conn.clone());
+        connections.insert(conn.id.clone(), Arc::new(conn.clone()));
         Ok(conn)
     }
 
@@ -59,7 +65,7 @@ impl AppState {
         let guard = self.connections.lock().await;
         guard
             .get(id)
-            .cloned()
+            .map(|entry| entry.as_ref().clone())
             .ok_or_else(|| Error::NotFound(format!("connection '{}'", id)))
     }
 }

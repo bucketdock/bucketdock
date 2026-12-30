@@ -1,6 +1,10 @@
 import { selfCopyReason, targetKey, numberedName, type CopyTarget } from "./copy-targets";
 import { getObjectMetadata, listKeysUnder, type ObjectTransfer } from "./tauri";
 
+export function newTransferId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `tx-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 export interface TransferGroup {
   source: string;
   target: string;

@@ -7,7 +7,7 @@ use crate::state::AppState;
 #[tauri::command]
 pub async fn list_connections(state: State<'_, AppState>) -> Result<Vec<Connection>> {
     let guard = state.connections.lock().await;
-    Ok(guard.values().cloned().collect())
+    Ok(guard.values().map(|c| c.as_ref().clone()).collect())
 }
 
 #[tauri::command]

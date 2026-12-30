@@ -8,7 +8,7 @@ mod deletion;
 pub use deletion::ReviewedObject;
 
 mod relocation;
-pub use relocation::{CopyDestination, MoveSummary, ObjectTransfer, TransferMode};
+pub use relocation::{CopyDestination, MoveSummary, ObjectTransfer, PendingCleanup, TransferMode};
 
 /// Classify a single S3 Contents entry against the listing prefix.
 ///

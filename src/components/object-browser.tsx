@@ -624,25 +624,25 @@ export default function ObjectBrowser() {
         if (t.status === "running" || t.status === "queued") continue;
         nextSeen.add(t.id);
         if (lastSeenDone.has(t.id)) continue;
-        const params = t.params;
-        if (t.kind === "move") {
+        const { kind, params } = t;
+        if (kind === "move") {
           const source = params.srcConnectionId === connId && params.srcBucket === bucket;
           const destination = params.dstConnectionId === connId && params.dstBucket === bucket;
           for (const item of params.moveObjects ?? []) {
             if (source && item.srcKey.startsWith(prefix)) changedKeys.push(item.srcKey);
             if (destination && item.dstKey.startsWith(prefix)) changedKeys.push(item.dstKey);
           }
-        } else if (t.kind === "delete" && params.connectionId === connId && params.bucket === bucket) {
+        } else if (kind === "delete" && params.connectionId === connId && params.bucket === bucket) {
           // A cancelled or failed batch can still have deleted earlier keys.
           for (const { key } of params.deleteObjects ?? []) {
             if (key.startsWith(prefix)) changedKeys.push(key);
           }
         } else if (t.status === "done") {
-          if (t.kind === "upload" && params.connectionId === connId &&
+          if (kind === "upload" && params.connectionId === connId &&
               params.bucket === bucket && params.key?.startsWith(prefix)) {
             changedKeys.push(params.key);
           }
-          if (t.kind === "copy" && params.dstConnectionId === connId &&
+          if (kind === "copy" && params.dstConnectionId === connId &&
               params.dstBucket === bucket && params.dstKey?.startsWith(prefix)) {
             changedKeys.push(params.dstKey);
           }

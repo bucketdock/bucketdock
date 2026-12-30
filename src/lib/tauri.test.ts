@@ -115,6 +115,28 @@ describe("delete / mutate commands target the correct backend", () => {
     });
   });
 
+  it("passes the approved Save snapshot through the download command", async () => {
+    invokeMock.mockResolvedValueOnce("original");
+    const snapshot = await tauri.snapshotDownloadTarget("/tmp/file");
+    expect(invokeMock).toHaveBeenLastCalledWith("snapshot_download_target", { localPath: "/tmp/file" });
+    await tauri.downloadFileTracked("c", "b", "key", "/tmp/file", "tx", undefined, snapshot);
+    expect(invokeMock).toHaveBeenLastCalledWith("download_file_tracked", {
+      connectionId: "c", bucket: "b", key: "key", localPath: "/tmp/file",
+      transferId: "tx", downloadRoot: null, saveSnapshot: "original",
+    });
+  });
+
+  it("retries cleanup by receipt without sending a new manifest", async () => {
+    const result = { status: "failed", error: "Access denied", loaded: 0, total: 0, cleanupId: "retry" };
+    invokeMock.mockResolvedValueOnce(result);
+    await expect(tauri.retryMoveCleanupTracked("receipt", "tx")).resolves.toEqual(result);
+    expect(invokeMock).toHaveBeenLastCalledWith("retry_move_cleanup_tracked", {
+      cleanupId: "receipt", transferId: "tx",
+    });
+    await tauri.discardMoveCleanup("retry");
+    expect(invokeMock).toHaveBeenLastCalledWith("discard_move_cleanup", { cleanupId: "retry" });
+  });
+
   it("listObjects sends null continuationToken when omitted", async () => {
     await tauri.listObjects("c", "b", "p/");
     expect(invokeMock).toHaveBeenLastCalledWith("list_objects", {

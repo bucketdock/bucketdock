@@ -88,13 +88,13 @@ Choose **Replace** when prompted.
 
 ### Transfer Queue
 
-- Background queue for uploads, downloads, and bucket-to-bucket copies
+- Up to four transfers run at once. Additional jobs wait in the queue.
 - Multipart uploads adjust part size for large files. Provider limits still apply.
-- Per-transfer status (running, done, failed, cancelled)
+- Per-transfer status (queued, running, done, failed, cancelled)
 - Live progress bar for uploads (per-part for multipart), downloads, and copies
-- Cancel a running transfer
-- Retry a failed transfer
-- Dock at the bottom-right with collapse and clear-finished actions
+- Cancel an individual transfer or a batch. Cancellation cannot reverse a request already accepted by storage.
+- Retry failed uploads, downloads and copies. **Retry cleanup** rechecks both locations and attempts only unconfirmed removals from a verified move. It is available for that session until the row is removed or a connection changes. Review failed deletes again before retrying.
+- **Clear finished** keeps failed rows for review.
 
 ### Metadata
 

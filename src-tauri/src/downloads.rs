@@ -82,17 +82,53 @@ pub(crate) struct Download {
     on_conflict: OnConflict,
 }
 
+fn original_file(parent: &OwnedFd, name: &str) -> io::Result<Option<fs::Stat>> {
+    Ok(match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => None,
+        Ok(info) if FileType::from_raw_mode(info.st_mode) == FileType::RegularFile => Some(info),
+        Ok(_) => return Err(conflict(name)),
+        Err(error) => return Err(error.into()),
+    })
+}
+
+// Include the parent identity even when the approved path did not exist.
+fn snapshot(parent: &OwnedFd, file: Option<&fs::Stat>) -> io::Result<String> {
+    let dir = fs::fstat(parent)?;
+    let path = format!("{}:{}", dir.st_dev, dir.st_ino);
+    Ok(match file {
+        Some(f) => format!(
+            "{path}:{}:{}:{}:{}:{}:{}:{}",
+            f.st_dev, f.st_ino, f.st_size, f.st_mtime, f.st_mtime_nsec, f.st_ctime, f.st_ctime_nsec
+        ),
+        None => path,
+    })
+}
+
+pub(crate) fn snapshot_target(local_path: &str) -> io::Result<String> {
+    let (parent, name) = destination(local_path, None)?;
+    snapshot(&parent, original_file(&parent, name)?.as_ref())
+}
+
 impl Download {
     pub(crate) fn start(local_path: &str, root: Option<&str>) -> io::Result<Self> {
+        Self::start_checked(local_path, root, None)
+    }
+
+    pub(crate) fn start_checked(
+        local_path: &str,
+        root: Option<&str>,
+        expected: Option<&str>,
+    ) -> io::Result<Self> {
         let (parent, name) = destination(local_path, root)?;
-        let original = match fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => None,
-            Ok(info) if FileType::from_raw_mode(info.st_mode) == FileType::RegularFile => {
-                Some(info)
+        let original = original_file(&parent, name)?;
+        if let Some(expected) = expected {
+            if snapshot(&parent, original.as_ref())? != expected {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("“{name}” changed while queued. The local file was kept."),
+                ));
             }
-            Ok(_) => return Err(conflict(name)),
-            Err(error) => return Err(error.into()),
-        };
+        }
         let on_conflict = if root.is_some() {
             OnConflict::KeepBoth
         } else if let Some(snapshot) = original {
@@ -213,6 +249,22 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
+
+    #[test]
+    fn queued_save_refuses_new_or_edited_files() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("notes");
+        let path = file.to_str().unwrap();
+        let absent = snapshot_target(path).unwrap();
+        fs::write(&file, "original").unwrap();
+        assert!(Download::start_checked(path, None, Some(&absent)).is_err());
+        let present = snapshot_target(path).unwrap();
+        assert!(Download::start_checked(path, None, Some(&present)).is_ok());
+        fs::write(&file, "new content").unwrap();
+        assert!(Download::start_checked(path, None, Some(&present)).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new content");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn validates_paths_before_creating_any_directories() {

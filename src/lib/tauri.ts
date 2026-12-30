@@ -266,7 +266,7 @@ export function uploadFileTracked(
   key: string,
   localPath: string,
   transferId: string,
-): Promise<void> {
+): Promise<TransferOutcome> {
   return call("upload_file_tracked", {
     connectionId,
     bucket,
@@ -276,6 +276,10 @@ export function uploadFileTracked(
   });
 }
 
+export function snapshotDownloadTarget(localPath: string): Promise<string> {
+  return call("snapshot_download_target", { localPath });
+}
+
 export function downloadFileTracked(
   connectionId: string,
   bucket: string,
@@ -283,7 +287,8 @@ export function downloadFileTracked(
   localPath: string,
   transferId: string,
   downloadRoot?: string,
-): Promise<void> {
+  saveSnapshot?: string,
+): Promise<TransferOutcome> {
   return call("download_file_tracked", {
     connectionId,
     bucket,
@@ -291,6 +296,7 @@ export function downloadFileTracked(
     localPath,
     transferId,
     downloadRoot: downloadRoot ?? null,
+    saveSnapshot,
   });
 }
 
@@ -318,7 +324,7 @@ export function transferObjectsTracked(
   objects: ObjectTransfer[],
   moveSource: boolean,
   transferId: string,
-): Promise<void> {
+): Promise<TransferOutcome> {
   return call("transfer_objects_tracked", {
     srcConnectionId,
     srcBucket,
@@ -328,6 +334,14 @@ export function transferObjectsTracked(
     moveSource,
     transferId,
   });
+}
+
+export function retryMoveCleanupTracked(cleanupId: string, transferId: string): Promise<TransferOutcome> {
+  return call("retry_move_cleanup_tracked", { cleanupId, transferId });
+}
+
+export function discardMoveCleanup(cleanupId: string): Promise<void> {
+  return call("discard_move_cleanup", { cleanupId });
 }
 
 export function cancelTransfer(transferId: string): Promise<void> {
@@ -342,7 +356,7 @@ export function deleteTracked(
   bucket: string,
   objects: ReviewedObject[],
   transferId: string,
-): Promise<void> {
+): Promise<TransferOutcome> {
   return call("delete_tracked", {
     connectionId,
     bucket,
@@ -353,8 +367,15 @@ export function deleteTracked(
 
 export interface TransferProgressEvent {
   id: string;
-  status: "running" | "done" | "failed" | "cancelled";
   loaded: number;
   total: number;
-  error: string | null;
+}
+
+/** The command result is authoritative even when progress events are missed. */
+export interface TransferOutcome {
+  status: "done" | "failed" | "cancelled";
+  loaded: number;
+  total: number;
+  error?: string | null;
+  cleanupId?: string | null;
 }

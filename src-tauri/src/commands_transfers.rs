@@ -1,57 +1,62 @@
+use crate::connections::Connection;
 use serde::Serialize;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::{Error, Result};
 use crate::s3::{
-    ConnectionLike, CopyDestination, MoveSummary, ObjectTransfer, ReviewedObject, S3Client,
-    TransferMode,
+    ConnectionLike, CopyDestination, MoveSummary, ObjectTransfer, PendingCleanup, ReviewedObject,
+    S3Client, TransferMode,
 };
 use crate::state::AppState;
 
 const TRANSFER_EVENT: &str = "transfer://progress";
 
-// Local uploads and cross-bucket copies both allocate multipart buffers.
-// Limit them together, even when an entire folder is queued at once.
-static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+// Enforce a shared limit even for callers outside the main window's queue.
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+pub struct PendingMove {
+    source: Weak<Connection>,
+    destination: Weak<Connection>,
+    src_bucket: String,
+    dst_bucket: String,
+    cleanup: PendingCleanup,
+}
 
 #[derive(Clone, Serialize)]
 struct TransferProgress<'a> {
     id: &'a str,
-    status: &'a str,
+    loaded: u64,
+    total: u64,
+}
+
+fn emit(app: &AppHandle, id: &str, loaded: u64, total: u64) {
+    let _ = app.emit(TRANSFER_EVENT, TransferProgress { id, loaded, total });
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferOutcome {
+    status: &'static str,
     loaded: u64,
     total: u64,
     error: Option<String>,
+    cleanup_id: Option<String>,
 }
 
-fn emit(app: &AppHandle, id: &str, status: &str, loaded: u64, total: u64, error: Option<String>) {
-    let _ = app.emit(
-        TRANSFER_EVENT,
-        TransferProgress {
-            id,
-            status,
-            loaded,
-            total,
-            error,
-        },
-    );
-}
-
-/// Run an async operation as a cancellable task, registering its abort handle
-/// in `AppState::transfers` keyed by `transfer_id` so `cancel_transfer` can
-/// abort it. Always emits a final event (done / error / cancelled).
+/// Progress events can arrive late or be missed. Return the final status
+/// with the command, after the task has exited and released its slot.
 async fn run_tracked<F, Fut>(
     app: AppHandle,
     state: &AppState,
     transfer_id: String,
-    total_hint: u64,
+    delete_count: u64,
     f: F,
-) -> Result<()>
+) -> Result<TransferOutcome>
 where
     F: FnOnce(AppHandle, String, Arc<MoveSummary>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<u64>> + Send + 'static,
 {
-    let app_for_task = app.clone();
     let id_for_task = transfer_id.clone();
     let summary = Arc::new(MoveSummary::default());
     let task_summary = summary.clone();
@@ -61,8 +66,12 @@ where
             return Err(Error::Other("Transfer already running".into()));
         }
         let handle = tokio::spawn(async move {
-            emit(&app_for_task, &id_for_task, "running", 0, total_hint, None);
-            f(app_for_task, id_for_task, task_summary).await
+            emit(&app, &id_for_task, 0, delete_count);
+            let _slot = SLOTS
+                .acquire()
+                .await
+                .expect("transfer semaphore is never closed");
+            f(app, id_for_task, task_summary).await
         });
         transfers.insert(transfer_id.clone(), handle.abort_handle());
         handle
@@ -71,54 +80,31 @@ where
     let res = handle.await;
     state.transfers.lock().await.remove(&transfer_id);
 
-    match res {
-        Ok(Ok(loaded)) => {
-            emit(
-                &app,
-                &transfer_id,
-                "done",
-                loaded,
-                loaded.max(total_hint),
-                None,
-            );
-            Ok(())
-        }
-        Ok(Err(e)) => {
-            let msg = e.to_string();
-            emit(
-                &app,
-                &transfer_id,
-                "failed",
-                0,
-                total_hint,
-                Some(msg.clone()),
-            );
-            Err(e)
-        }
-        Err(join_err) if join_err.is_cancelled() => {
-            emit(
-                &app,
-                &transfer_id,
-                "cancelled",
-                0,
-                total_hint,
-                summary.interrupted(),
-            );
-            Ok(())
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            emit(
-                &app,
-                &transfer_id,
-                "failed",
-                0,
-                total_hint,
-                Some(msg.clone()),
-            );
-            Err(Error::Other(msg))
-        }
-    }
+    let (status, loaded, error) = match res {
+        Ok(Ok(loaded)) => ("done", loaded, None),
+        Ok(Err(e)) => ("failed", 0, Some(e.to_string())),
+        Err(e) if e.is_cancelled() => ("cancelled", 0, summary.interrupted()),
+        Err(e) => ("failed", 0, Some(e.to_string())),
+    };
+    // Only delete jobs supply an object count. Other jobs report bytes.
+    let loaded = if delete_count > 0 {
+        summary.removed() as u64
+    } else {
+        loaded
+    };
+    let cleanup_id =
+        if status == "failed" && state.pending_moves.lock().await.contains_key(&transfer_id) {
+            Some(transfer_id)
+        } else {
+            None
+        };
+    Ok(TransferOutcome {
+        status,
+        loaded,
+        total: loaded.max(delete_count),
+        error,
+        cleanup_id,
+    })
 }
 
 #[tauri::command]
@@ -130,27 +116,28 @@ pub async fn upload_file_tracked(
     transfer_id: String,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<()> {
+) -> Result<TransferOutcome> {
     run_tracked(app, &state, transfer_id, 0, move |app, id, _| async move {
         let conn = app
             .state::<AppState>()
             .get_connection(&connection_id)
             .await?;
-        let _slot = UPLOAD_SLOTS
-            .acquire()
-            .await
-            .expect("upload semaphore is never closed");
         let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
         let total = tokio::fs::metadata(&local_path).await?.len();
-        emit(&app, &id, "running", 0, total, None);
+        emit(&app, &id, 0, total);
         let (uploaded, _) = client
             .upload_file_with_progress(&bucket, &key, &local_path, None, |loaded| {
-                emit(&app, &id, "running", loaded, loaded.max(total), None);
+                emit(&app, &id, loaded, loaded.max(total));
             })
             .await?;
         Ok(uploaded)
     })
     .await
+}
+
+#[tauri::command]
+pub fn snapshot_download_target(local_path: String) -> Result<String> {
+    Ok(crate::downloads::snapshot_target(&local_path)?)
 }
 
 #[tauri::command]
@@ -160,28 +147,27 @@ pub async fn download_file_tracked(
     key: String,
     local_path: String,
     download_root: Option<String>,
+    save_snapshot: Option<String>,
     transfer_id: String,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<()> {
+) -> Result<TransferOutcome> {
+    // Bind the Save approval to this file before waiting for a worker.
+    // Bulk downloads open their files only once they have a slot.
+    let single = if download_root.is_none() {
+        Some(crate::downloads::Download::start_checked(
+            &local_path,
+            None,
+            save_snapshot.as_deref(),
+        )?)
+    } else {
+        None
+    };
     run_tracked(app, &state, transfer_id, 0, move |app, id, _| async move {
-        // A single Save grants replacement permission for the original
-        // destination only. Snapshot it before waiting behind other jobs.
-        let single = if download_root.is_none() {
-            Some(crate::downloads::Download::start(&local_path, None)?)
-        } else {
-            None
-        };
         let conn = app
             .state::<AppState>()
             .get_connection(&connection_id)
             .await?;
-        // Bulk jobs wait for a slot before opening any directories or files.
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-        let _slot = SLOTS
-            .acquire()
-            .await
-            .expect("download semaphore is never closed");
         let destination = match single {
             Some(download) => download,
             None => crate::downloads::Download::start(&local_path, download_root.as_deref())?,
@@ -189,7 +175,7 @@ pub async fn download_file_tracked(
         let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
         client
             .download_with_progress(&bucket, &key, destination, |loaded, total| {
-                emit(&app, &id, "running", loaded, total, None)
+                emit(&app, &id, loaded, total)
             })
             .await
     })
@@ -207,9 +193,7 @@ pub async fn transfer_objects_tracked(
     transfer_id: String,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<()> {
-    // Register before any asynchronous preparation. Progress events are
-    // informational only, including the final notification after cleanup.
+) -> Result<TransferOutcome> {
     run_tracked(
         app,
         &state,
@@ -222,7 +206,7 @@ pub async fn transfer_objects_tracked(
                 let resolve = |key: &str| {
                     connections
                         .get(key)
-                        .map(ConnectionLike::from)
+                        .cloned()
                         .ok_or_else(|| Error::NotFound(format!("connection '{key}'")))
                 };
                 (resolve(&src_connection_id)?, resolve(&dst_connection_id)?)
@@ -231,11 +215,7 @@ pub async fn transfer_objects_tracked(
                 && (src_connection_id == dst_connection_id
                     || endpoint_identity(src.endpoint.as_deref())
                         == endpoint_identity(dst.endpoint.as_deref()));
-            let _slot = UPLOAD_SLOTS
-                .acquire()
-                .await
-                .expect("upload semaphore is never closed");
-            let source = S3Client::from_connection(&src).await?;
+            let source = S3Client::from_connection(&ConnectionLike::from(src.as_ref())).await?;
             let other;
             let destination = if src_connection_id == dst_connection_id
                 && src.provider == "aws"
@@ -243,7 +223,7 @@ pub async fn transfer_objects_tracked(
             {
                 CopyDestination::SameClient
             } else {
-                other = S3Client::from_connection(&dst).await?;
+                other = S3Client::from_connection(&ConnectionLike::from(dst.as_ref())).await?;
                 CopyDestination::ViaDisk(&other)
             };
             let mode = if move_source {
@@ -251,7 +231,7 @@ pub async fn transfer_objects_tracked(
             } else {
                 TransferMode::Copy
             };
-            source
+            let result = source
                 .transfer_objects(
                     &src_bucket,
                     destination,
@@ -259,9 +239,90 @@ pub async fn transfer_objects_tracked(
                     objects,
                     mode,
                     same_bucket,
-                    |loaded, total| emit(&app, &id, "running", loaded, total, None),
+                    |loaded, total| emit(&app, &id, loaded, total),
                 )
-                .await
+                .await;
+            if let Some(cleanup) = summary.take_pending() {
+                state.pending_moves.lock().await.insert(
+                    id,
+                    PendingMove {
+                        source: Arc::downgrade(&src),
+                        destination: Arc::downgrade(&dst),
+                        src_bucket,
+                        dst_bucket,
+                        cleanup,
+                    },
+                );
+            }
+            result
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn discard_move_cleanup(cleanup_id: String, state: State<'_, AppState>) -> Result<()> {
+    state.pending_moves.lock().await.remove(&cleanup_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn retry_move_cleanup_tracked(
+    cleanup_id: String,
+    transfer_id: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<TransferOutcome> {
+    // Claim the receipt once, even if cancellation arrives before the task
+    // gets a slot. Only unconfirmed deletions can yield a fresh receipt.
+    let pending = state
+        .pending_moves
+        .lock()
+        .await
+        .remove(&cleanup_id)
+        .ok_or_else(|| {
+            Error::Other("Cleanup is no longer available. Review both locations.".into())
+        })?;
+    run_tracked(
+        app,
+        &state,
+        transfer_id,
+        0,
+        move |app, id, summary| async move {
+            let state = app.state::<AppState>();
+            let (src, dst) = {
+                let connections = state.connections.lock().await;
+                let current = |profile: &Weak<Connection>| {
+                    profile
+                        .upgrade()
+                        .filter(|c| connections.get(&c.id).is_some_and(|p| Arc::ptr_eq(c, p)))
+                        .ok_or_else(|| {
+                            Error::Other(
+                                "Connection settings changed. Review both locations.".into(),
+                            )
+                        })
+                };
+                (current(&pending.source)?, current(&pending.destination)?)
+            };
+            let source = S3Client::from_connection(&ConnectionLike::from(src.as_ref())).await?;
+            let dest = S3Client::from_connection(&ConnectionLike::from(dst.as_ref())).await?;
+            let result = source
+                .finish_move(
+                    &pending.src_bucket,
+                    &dest,
+                    &pending.dst_bucket,
+                    pending.cleanup,
+                    Some(&summary),
+                )
+                .await;
+            if let Some(cleanup) = summary.take_pending() {
+                state
+                    .pending_moves
+                    .lock()
+                    .await
+                    .insert(id, PendingMove { cleanup, ..pending });
+            }
+            result
         },
     )
     .await
@@ -284,14 +345,14 @@ pub async fn delete_tracked(
     transfer_id: String,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<()> {
+) -> Result<TransferOutcome> {
     let total = objects.len() as u64;
     run_tracked(
         app,
         &state,
         transfer_id,
         total,
-        move |app, id, _| async move {
+        move |app, id, summary| async move {
             let conn = app
                 .state::<AppState>()
                 .get_connection(&connection_id)
@@ -300,7 +361,8 @@ pub async fn delete_tracked(
             let aws = conn.provider == "aws" && conn.endpoint.as_deref().is_none_or(str::is_empty);
             client
                 .delete_reviewed(&bucket, &objects, aws, |loaded| {
-                    emit(&app, &id, "running", loaded, total, None);
+                    summary.record_removed(loaded as usize);
+                    emit(&app, &id, loaded, total);
                 })
                 .await?;
             Ok(total)
