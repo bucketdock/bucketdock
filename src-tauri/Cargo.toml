@@ -38,7 +38,6 @@ anyhow = "1"
 thiserror = "2"
 keyring = { version = "3", features = ["apple-native"] }
 futures = "0.3"
-bytes = "1"
 url = "2"
 time = { version = "0.3", features = ["serde-well-known"] }
 dirs = "7"

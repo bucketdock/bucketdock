@@ -11,11 +11,14 @@ use aws_smithy_types::body::SdkBody;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+mod multipart;
+
 #[derive(Debug)]
 struct Step {
     route: &'static str,
     headers: Vec<(&'static str, &'static str)>,
     pause: Option<tokio::sync::oneshot::Sender<()>>,
+    resume: Option<tokio::sync::oneshot::Receiver<()>>,
     xml_fragments: Vec<&'static str>,
     payload: Option<&'static [u8]>,
     response: HttpResponse,
@@ -26,6 +29,7 @@ fn step(route: &'static str, status: u16, body: &'static str) -> Step {
         route,
         headers: Vec::new(),
         pause: None,
+        resume: None,
         payload: None,
         xml_fragments: vec![],
         response: HttpResponse::new(status.try_into().unwrap(), SdkBody::from(body)),
@@ -49,6 +53,12 @@ impl HttpConnector for Script {
         // The upload ID is what makes the former safe.
         if let Some((path, query)) = next.route.split_once('?') {
             assert_eq!(route, path);
+            if query.starts_with("partNumber=") {
+                assert!(
+                    request.body().try_clone().is_some(),
+                    "Part cannot be retried"
+                );
+            }
             assert!(url
                 .query()
                 .unwrap_or_default()
@@ -81,7 +91,11 @@ impl HttpConnector for Script {
             }
             if let Some(notify) = next.pause {
                 notify.send(()).unwrap();
-                std::future::pending::<()>().await;
+                if let Some(resume) = next.resume {
+                    resume.await.unwrap();
+                } else {
+                    std::future::pending::<()>().await;
+                }
             }
             Ok(next.response)
         })
@@ -581,25 +595,6 @@ async fn upload_writes_only_if_the_key_is_still_available() {
         let result = upload(vec![step("HEAD /dest/report", 404, ""), put], 4).await;
         assert_eq!(result.is_ok(), status == 200);
     }
-}
-
-#[tokio::test]
-async fn multipart_upload_aborts_on_collision_at_completion() {
-    let mut part = step("PUT /dest/report", 200, "");
-    part.response.headers_mut().insert("etag", "\"part-1\"");
-    let mut last = step("PUT /dest/report", 200, "");
-    last.response.headers_mut().insert("etag", "\"part-2\"");
-    let mut complete = step("POST /dest/report", 412, "");
-    complete.headers.push(("if-none-match", "*"));
-    let steps = vec![
-        step("HEAD /dest/report", 404, ""),
-        step("POST /dest/report", 200, "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>"),
-        part,
-        last,
-        complete,
-        step("DELETE /dest/report?uploadId=id", 204, ""),
-    ];
-    assert!(upload(steps, 8 * 1024 * 1024 + 1).await.is_err());
 }
 
 #[tokio::test]

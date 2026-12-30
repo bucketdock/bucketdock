@@ -90,6 +90,7 @@ Choose **Replace** when prompted.
 ### Transfer Queue
 
 - Background queue for uploads, downloads, and bucket-to-bucket copies
+- Multipart uploads adjust part size for large files. Provider limits still apply.
 - Per-transfer status (running, done, failed, cancelled)
 - Live progress bar for uploads (per-part for multipart), downloads, and copies
 - Cancel a running transfer

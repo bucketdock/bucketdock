@@ -1,3 +1,4 @@
+use aws_sdk_s3::operation::abort_multipart_upload::builders::AbortMultipartUploadFluentBuilder;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -180,6 +181,41 @@ fn percent_encode_key(key: &str) -> String {
 
 pub struct S3Client {
     client: aws_sdk_s3::Client,
+}
+
+fn upload_part_size(bytes: u64) -> Result<u64> {
+    let part_size = (8 * 1024 * 1024).max(bytes.div_ceil(10_000));
+    if part_size > 5 * 1024 * 1024 * 1024 {
+        return Err(Error::Other(
+            "File exceeds the S3 multipart upload limit.".into(),
+        ));
+    }
+    Ok(part_size)
+}
+
+// Tokio cancellation drops the transfer future without running its error path.
+// Keep cleanup armed until CompleteMultipartUpload succeeds.
+struct PendingUpload {
+    id: String,
+    abort_request: Option<AbortMultipartUploadFluentBuilder>,
+}
+
+impl PendingUpload {
+    fn start_abort(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let request = self.abort_request.take()?;
+        Some(tokio::spawn(async move {
+            if let Err(err) = request.send().await {
+                log::warn!("Could not abort unfinished multipart upload: {err}");
+            }
+        }))
+    }
+}
+
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        // Dropping the handle detaches the cleanup task from its cancelled parent.
+        drop(self.start_abort());
+    }
 }
 
 impl S3Client {
@@ -569,11 +605,9 @@ impl S3Client {
     where
         F: FnMut(u64) + Send,
     {
-        use aws_sdk_s3::primitives::ByteStream;
+        use aws_sdk_s3::primitives::{ByteStream, Length};
         use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
-        use bytes::Bytes;
-        use std::path::Path;
-        use tokio::io::AsyncReadExt;
+        use std::os::unix::fs::MetadataExt;
 
         // Relocations already preflight the full manifest. Check local uploads
         // too, since some compatible providers ignore conditional writes.
@@ -582,17 +616,25 @@ impl S3Client {
                 "“{key}” already exists. Rename the file before uploading."
             )));
         }
-        let size = tokio::fs::metadata(local_path).await?.len();
-        let part_size: u64 = 8 * 1024 * 1024;
+        let original = tokio::fs::metadata(local_path).await?;
+        if !original.is_file() {
+            return Err(Error::Other("Select a regular file to upload.".into()));
+        }
+        let size = original.len();
+        let part_size = upload_part_size(size)?;
         let expires = match source {
             Some(metadata) => metadata.expires_date()?,
             None => None,
         };
         if size <= part_size {
-            let body = ByteStream::from_path(Path::new(local_path))
+            let body = ByteStream::read_from()
+                .path(local_path)
+                .length(Length::Exact(size))
+                .build()
                 .await
                 .map_err(fmt_sdk_err)?;
-            let response = self.client
+            let response = self
+                .client
                 .put_object()
                 .bucket(bucket)
                 .key(key)
@@ -610,10 +652,11 @@ impl S3Client {
                 .await
                 .map_err(fmt_sdk_err)?;
             on_progress(size);
-            return Ok((size, response.e_tag().map(str::to_owned)));
+            return Ok((size, response.e_tag));
         }
 
-        let create = self.client
+        let create = self
+            .client
             .create_multipart_upload()
             .bucket(bucket)
             .key(key)
@@ -624,94 +667,97 @@ impl S3Client {
             .set_content_disposition(source.and_then(|m| m.content_disposition.clone()))
             .set_content_encoding(source.and_then(|m| m.content_encoding.clone()))
             .set_content_language(source.and_then(|m| m.content_language.clone()))
-            .set_metadata(source.map(|m| m.metadata.clone()))
-            .send()
-            .await
-            .map_err(fmt_sdk_err)?;
-        let upload_id = create
-            .upload_id()
-            .ok_or_else(|| Error::S3("missing upload id".into()))?
-            .to_string();
+            .set_metadata(source.map(|m| m.metadata.clone()));
+        let abort = self.client.abort_multipart_upload().bucket(bucket).key(key);
+        // Keep listening for the upload ID even when cancelled during initiation.
+        // An unclaimed task result drops the guard and aborts the new upload.
+        let mut upload = tokio::spawn(async move {
+            let response = create.send().await.map_err(fmt_sdk_err)?;
+            let id = response
+                .upload_id()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| Error::S3("Missing upload ID".into()))?;
+            Ok::<_, Error>(PendingUpload {
+                id: id.into(),
+                abort_request: Some(abort.upload_id(id)),
+            })
+        })
+        .await
+        .map_err(|e| Error::Other(e.to_string()))??;
 
-        let result: Result<Vec<CompletedPart>> = async {
-            let mut file = tokio::fs::File::open(local_path).await?;
-            let mut completed: Vec<CompletedPart> = Vec::new();
-            let mut buf = vec![0u8; part_size as usize];
-            let mut part_number: i32 = 1;
-            let mut loaded: u64 = 0;
+        let result = async {
+            let mut completed = Vec::new();
+            let mut loaded = 0;
             loop {
-                // Fill buffer; read may return short reads.
-                let mut filled = 0usize;
-                while filled < buf.len() {
-                    let n = file.read(&mut buf[filled..]).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
+                // Path-backed ranges allow SDK retries. Recheck the file before
+                // each range and before publishing the completed upload.
+                let now = tokio::fs::metadata(local_path).await?;
+                if now.len() != size
+                    || now.dev() != original.dev()
+                    || now.ino() != original.ino()
+                    || now.ctime() != original.ctime()
+                    || now.ctime_nsec() != original.ctime_nsec()
+                {
+                    return Err(Error::Other("File changed during upload.".into()));
                 }
-                if filled == 0 {
+                if loaded == size {
                     break;
                 }
-                let chunk = Bytes::copy_from_slice(&buf[..filled]);
-                let body = ByteStream::from(chunk);
+                let length = part_size.min(size - loaded);
+                let body = ByteStream::read_from()
+                    .path(local_path)
+                    .offset(loaded)
+                    .length(Length::Exact(length))
+                    .buffer_size(64 * 1024)
+                    .build()
+                    .await
+                    .map_err(fmt_sdk_err)?;
+                let part_number = completed.len() as i32 + 1;
                 let resp = self
                     .client
                     .upload_part()
                     .bucket(bucket)
                     .key(key)
-                    .upload_id(&upload_id)
+                    .upload_id(&upload.id)
                     .part_number(part_number)
                     .body(body)
                     .send()
                     .await
                     .map_err(fmt_sdk_err)?;
+                let tag = resp
+                    .e_tag()
+                    .ok_or_else(|| Error::S3("Missing part ETag".into()))?;
                 completed.push(
                     CompletedPart::builder()
-                        .set_e_tag(resp.e_tag().map(|s| s.to_string()))
+                        .e_tag(tag)
                         .part_number(part_number)
                         .build(),
                 );
-                loaded += filled as u64;
+                loaded += length;
                 on_progress(loaded);
-                part_number += 1;
-                if filled < buf.len() {
-                    break;
-                }
             }
-            if loaded != size {
-                return Err(Error::Other("File size changed during upload.".into()));
-            }
-            Ok(completed)
-        }
-        .await;
 
-        let result = match result {
-            Ok(completed) => {
-                let mp = CompletedMultipartUpload::builder()
-                    .set_parts(Some(completed))
-                    .build();
-                self.client
-                    .complete_multipart_upload()
-                    .bucket(bucket)
-                    .key(key)
-                    .upload_id(&upload_id)
-                    .if_none_match("*")
-                    .multipart_upload(mp)
-                    .send()
-                    .await
-                    .map(|out| (size, out.e_tag().map(str::to_owned)))
-                    .map_err(fmt_sdk_err)
-            }
-            Err(e) => Err(e),
-        };
-        if result.is_err() {
-            // A conditional write may also fail at completion.
-            let _ = self.client.abort_multipart_upload()
+            let parts = CompletedMultipartUpload::builder()
+                .set_parts(Some(completed))
+                .build();
+            let response = self
+                .client
+                .complete_multipart_upload()
                 .bucket(bucket)
                 .key(key)
-                .upload_id(&upload_id)
+                .upload_id(&upload.id)
+                .if_none_match("*")
+                .multipart_upload(parts)
                 .send()
-                .await;
+                .await
+                .map_err(fmt_sdk_err)?;
+            Ok((size, response.e_tag))
+        }
+        .await;
+        if result.is_ok() {
+            upload.abort_request = None;
+        } else if let Some(cleanup) = upload.start_abort() {
+            let _ = cleanup.await;
         }
         result
     }
