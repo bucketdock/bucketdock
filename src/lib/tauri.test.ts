@@ -168,13 +168,13 @@ describe("delete / mutate commands target the correct backend", () => {
     });
   });
 
-  it("getPresignedUrl defaults expiresInSecs to 3600", async () => {
+  it("getPresignedUrl defaults expiresSecs to 3600", async () => {
     await tauri.getPresignedUrl("c", "b", "k");
     expect(invokeMock).toHaveBeenLastCalledWith("get_presigned_url", {
       connectionId: "c",
       bucket: "b",
       key: "k",
-      expiresInSecs: 3600,
+      expiresSecs: 3600,
     });
   });
 
@@ -184,7 +184,7 @@ describe("delete / mutate commands target the correct backend", () => {
       connectionId: "c",
       bucket: "b",
       key: "k",
-      expiresInSecs: 42,
+      expiresSecs: 42,
     });
   });
 

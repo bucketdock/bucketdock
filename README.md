@@ -75,8 +75,7 @@ Choose **Replace** when prompted.
 - Delete multiple selected objects
 - Delete prefixes recursively
 - Delete confirmation lists every item that will be removed
-- Open a file through a presigned URL
-- Inline preview for images, audio, video, PDFs, and text files
+- Preview up to 4 MiB of text and supported media up to 32 MiB inline. PDF previews show the first page. For larger or unsupported files use **Download** or **Open in browser**. Opening in the browser generates a temporary link valid for five minutes.
 - Copy files between buckets, including across different connections and providers
 - Copy whole folders between buckets (recursive multi-file copy)
 - Move files and folders between buckets. BucketDock verifies every copy and its supported metadata before removing any originals. An interruption during cleanup can leave copies in both locations or some originals already removed.

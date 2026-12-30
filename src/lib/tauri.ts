@@ -144,13 +144,13 @@ export function getPresignedUrl(
   connectionId: string,
   bucket: string,
   key: string,
-  expiresInSecs?: number,
+  expiresSecs?: number,
 ): Promise<string> {
   return call("get_presigned_url", {
     connectionId,
     bucket,
     key,
-    expiresInSecs: expiresInSecs ?? 3600,
+    expiresSecs: expiresSecs ?? 3600,
   });
 }
 

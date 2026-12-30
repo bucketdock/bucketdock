@@ -125,7 +125,7 @@ pub struct ObjectInfo {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ObjectPreview {
-    /// Detected content type (from S3 head, or sniffed from first bytes).
+    /// Content type returned by the storage provider.
     pub content_type: Option<String>,
     /// Total object size.
     pub size: i64,
@@ -521,6 +521,11 @@ impl S3Client {
         use aws_sdk_s3::presigning::PresigningConfig;
         use std::time::Duration;
 
+        if !(1..=604_800).contains(&expires_secs) {
+            return Err(Error::Other(
+                "Link lifetime must be between 1 second and 7 days.".into(),
+            ));
+        }
         let config = PresigningConfig::builder()
             .expires_in(Duration::from_secs(expires_secs))
             .build()
@@ -845,22 +850,59 @@ impl S3Client {
             .send()
             .await
             .map_err(fmt_sdk_err)?;
-        let total = head.content_length().unwrap_or(0);
-        let content_type = head.content_type().map(|s| s.to_string());
-
-        let mut req = self.client.get_object().bucket(bucket).key(key);
-        let last = max_bytes.saturating_sub(1);
-        let range = format!("bytes=0-{}", last);
-        req = req.range(range);
-
-        let resp = req.send().await.map_err(fmt_sdk_err)?;
-        let bytes = resp
-            .body
-            .collect()
-            .await
-            .map_err(fmt_sdk_err)?
-            .into_bytes();
-        let complete = (bytes.len() as i64) >= total;
+        let total = head
+            .content_length()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| Error::S3("Missing preview length.".into()))?;
+        let content_type = head.content_type().map(str::to_owned);
+        const TEXT_LIMIT: u64 = 4 * 1024 * 1024;
+        const MEDIA_LIMIT: u64 = 32 * 1024 * 1024;
+        // A text file may have no extension. Its first few MiB are useful,
+        // whereas a partial image, movie or PDF cannot be rendered reliably.
+        let mime = head.content_type().unwrap_or_default().to_ascii_lowercase();
+        let text = mime.starts_with("text/") || mime.starts_with("application/json");
+        let limit = max_bytes.min(if text { TEXT_LIMIT } else { MEDIA_LIMIT });
+        let mut bytes = Vec::new();
+        let skip = limit > TEXT_LIMIT && total as u64 > limit;
+        let wanted = limit.min(total as u64) as usize;
+        if wanted > 0 && !skip {
+            let mut request = self
+                .client
+                .get_object()
+                .bucket(bucket)
+                .key(key)
+                .range(format!("bytes=0-{}", wanted - 1));
+            if let Some(tag) = head.e_tag() {
+                request = request.if_match(tag);
+            }
+            let response = request.send().await.map_err(fmt_sdk_err)?;
+            if head.version_id() != response.version_id()
+                || head
+                    .e_tag()
+                    .zip(response.e_tag())
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return Err(Error::S3(
+                    "The file changed while loading its preview.".into(),
+                ));
+            }
+            let mut body = response.body;
+            // Compatible providers can ignore Range. Never collect an unbounded body.
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk.map_err(fmt_sdk_err)?;
+                let take = chunk.len().min(wanted - bytes.len());
+                bytes.extend_from_slice(&chunk[..take]);
+                if bytes.len() == wanted {
+                    break;
+                }
+            }
+            if bytes.len() != wanted {
+                return Err(Error::S3(
+                    "Preview ended before the requested range.".into(),
+                ));
+            }
+        }
+        let complete = bytes.len() as i64 == total;
         let body_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
 
         Ok(ObjectPreview {

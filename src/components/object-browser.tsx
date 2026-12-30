@@ -2241,6 +2241,7 @@ export default function ObjectBrowser() {
           connectionId={connId}
           bucket={bucket}
           objectKey={previewKey}
+          onDownload={() => void handleDownload([previewKey])}
         />
       )}
 

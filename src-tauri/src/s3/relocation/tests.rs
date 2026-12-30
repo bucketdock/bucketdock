@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 mod multipart;
 mod pagination;
+mod previews;
 
 #[derive(Debug)]
 struct Step {
