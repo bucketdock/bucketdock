@@ -1,6 +1,6 @@
 use tauri::State;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::s3::{BucketInfo, ConnectionLike, ListPage, ObjectInfo, ObjectMetadata, ObjectPreview, S3Client};
 use crate::state::AppState;
 
@@ -238,14 +238,9 @@ pub async fn head_object_content_types(
 /// themselves are not yielded.
 #[tauri::command]
 pub async fn walk_local_files(local_dir: String) -> Result<Vec<LocalFileEntry>> {
-    let root = std::path::PathBuf::from(&local_dir);
-    let entries = tokio::task::spawn_blocking(move || -> Result<Vec<LocalFileEntry>> {
-        collect_local_files(&root)
-    })
-    .await
-    .map_err(|e| crate::error::Error::Other(e.to_string()))??;
-
-    Ok(entries)
+    tokio::task::spawn_blocking(move || collect_local_files(std::path::Path::new(&local_dir)))
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?
 }
 
 #[derive(serde::Serialize)]
@@ -258,21 +253,28 @@ pub struct LocalFileEntry {
 fn collect_local_files(root: &std::path::Path) -> Result<Vec<LocalFileEntry>> {
     use walkdir::WalkDir;
 
+    fn path_string(path: &std::path::Path) -> Result<String> {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Other("Cannot upload a non-UTF-8 path.".into()))
+    }
+
     let mut out = Vec::new();
-    for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(root) {
+        let entry = entry.map_err(std::io::Error::from)?;
         if !entry.file_type().is_file() {
             continue;
         }
-        let abs = entry.path().to_path_buf();
-        let rel = abs
+        // On macOS a backslash is a filename character. Replacing it with
+        // '/' can silently send a file to a different object key.
+        let absolute = entry.path();
+        let relative = absolute
             .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let size = abs.metadata().map(|m| m.len()).unwrap_or(0);
+            .map_err(|_| Error::Other("File outside the selected folder.".into()))?;
         out.push(LocalFileEntry {
-            absolute_path: abs.to_string_lossy().into_owned(),
-            relative_path: rel,
-            size,
+            absolute_path: path_string(absolute)?,
+            relative_path: path_string(relative)?,
+            size: entry.metadata().map_err(std::io::Error::from)?.len(),
         });
     }
     Ok(out)
@@ -299,10 +301,8 @@ mod tests {
 
     #[test]
     fn collect_local_files_returns_relative_paths_and_sizes() {
-        let root = std::env::temp_dir().join(format!(
-            "bucketdock-walk-files-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         std::fs::create_dir_all(root.join("nested/child")).expect("create dirs");
 
         let top = root.join("top.txt");
@@ -310,7 +310,7 @@ mod tests {
         std::fs::write(&top, b"abc").expect("write top file");
         std::fs::write(&nested, b"abcdef").expect("write nested file");
 
-        let mut out = collect_local_files(&root).expect("collect files");
+        let mut out = collect_local_files(root).expect("collect files");
         out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
         assert_eq!(out.len(), 2);
@@ -319,6 +319,22 @@ mod tests {
         assert_eq!(out[1].relative_path, "top.txt");
         assert_eq!(out[1].size, 3);
 
-        std::fs::remove_dir_all(&root).expect("cleanup temp tree");
+        assert!(collect_local_files(&root.join("missing")).is_err());
+    }
+
+    #[test]
+    fn folder_upload_preserves_distinct_paths_with_backslashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::fs::write(root.join("a/b"), b"nested").unwrap();
+        std::fs::write(root.join(r"a\b"), b"single").unwrap();
+        let mut paths: Vec<_> = collect_local_files(root)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.relative_path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["a/b", r"a\b"]);
     }
 }
