@@ -18,6 +18,13 @@ describe("friendlyConnectionError", () => {
     expect(msg).not.toMatch(/buckets field/i);
   });
 
+  it("uses the failure reason when ListBuckets is just the operation name", () => {
+    const ctx = { hasBucketFilter: false };
+    expect(friendlyConnectionError("ListBuckets: dispatch failure", ctx)).toMatch(/couldn't reach/i);
+    expect(friendlyConnectionError("ListBuckets: SignatureDoesNotMatch", ctx)).toMatch(/secret access key/i);
+    expect(friendlyConnectionError("ListBuckets: Access denied", ctx)).toMatch(/buckets field/i);
+  });
+
   it("recognises SignatureDoesNotMatch as a wrong-secret error", () => {
     const msg = friendlyConnectionError(
       new Error("SignatureDoesNotMatch: ..."),

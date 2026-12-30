@@ -305,9 +305,7 @@ impl S3Client {
             // in the request path so scoped tokens and account-endpoint signing
             // stay aligned.
             .force_path_style(
-                conn.provider == "custom"
-                    || conn.provider == "r2"
-                    || conn.provider == "hetzner",
+                conn.provider == "custom" || conn.provider == "r2" || conn.provider == "hetzner",
             )
             .build();
 

@@ -6,7 +6,7 @@ import { formatDistanceToNow } from "date-fns";
 
 import { isTauri, type Connection } from "@/lib/tauri";
 import { loadConnectionBuckets, selectListedBucket } from "@/lib/connection-buckets";
-import { friendlyConnectionError } from "@/lib/connection-errors";
+import { friendlyConnectionError, isAccessDenied } from "@/lib/connection-errors";
 import { useAppStore } from "@/store/app-store";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -16,18 +16,6 @@ import ConnectionFormModal from "@/components/connection-form-modal";
 
 interface BucketsPaneProps {
   connectionId: string;
-}
-
-/** Recognise the common "scoped credentials can't ListBuckets" failure modes
- * so we can show concrete remediation steps instead of a raw S3 error. */
-function isLikelyScopedCredsError(msg: string): boolean {
-  const m = msg.toLowerCase();
-  return (
-    m.includes("accessdenied") ||
-    m.includes("not authorized") ||
-    m.includes("forbidden") ||
-    m.includes("listbuckets")
-  );
 }
 
 /**
@@ -82,8 +70,7 @@ function ConnectionBuckets({ connectionId }: BucketsPaneProps) {
   }, [buckets, loadBuckets]);
 
   const hasBucketFilter = !!connection?.bucket_filter?.trim();
-  const scopedHint =
-    error && !hasBucketFilter && isLikelyScopedCredsError(error);
+  const scopedHint = error && !hasBucketFilter && isAccessDenied(error);
   const friendlyError = error
     ? friendlyConnectionError(new Error(error), { hasBucketFilter })
     : null;

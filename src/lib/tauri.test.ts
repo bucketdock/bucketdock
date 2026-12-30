@@ -16,6 +16,18 @@ beforeEach(() => {
   invokeMock.mockResolvedValue(undefined);
 });
 
+it("tests the draft with an optional saved profile identifier", async () => {
+  const input: tauri.ConnectionInput = {
+    name: "Draft", provider: "aws", access_key_id: "key", secret_access_key: "",
+    endpoint: null, region: "eu-west-1", bucket_filter: "photos",
+  };
+  await tauri.testConnection(input, "saved");
+  expect(invokeMock).toHaveBeenLastCalledWith("test_connection", { input, id: "saved" });
+  const fresh = { ...input, secret_access_key: "new" };
+  await tauri.testConnection(fresh);
+  expect(invokeMock).toHaveBeenLastCalledWith("test_connection", { input: fresh, id: null });
+});
+
 describe("delete / mutate commands target the correct backend", () => {
   it("only sends the reviewed keys and their ETags to the tracked delete command", async () => {
     const objects = [

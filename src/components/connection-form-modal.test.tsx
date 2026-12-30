@@ -1,19 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const addConnectionMock = vi.fn();
 const updateConnectionMock = vi.fn();
 const testConnectionMock = vi.fn();
-const listBucketsMock = vi.fn();
-const listObjectsMock = vi.fn();
 
 vi.mock("@/lib/tauri", () => ({
+  isTauri: () => false,
   addConnection: (...args: unknown[]) => addConnectionMock(...args),
   updateConnection: (...args: unknown[]) => updateConnectionMock(...args),
   testConnection: (...args: unknown[]) => testConnectionMock(...args),
-  listBuckets: (...args: unknown[]) => listBucketsMock(...args),
-  listObjects: (...args: unknown[]) => listObjectsMock(...args),
 }));
 
 const toastSuccessMock = vi.fn();
@@ -26,14 +23,15 @@ vi.mock("sonner", () => ({
 }));
 
 import ConnectionFormModal from "@/components/connection-form-modal";
+import ConnectionsSidebar from "@/components/connections-sidebar";
+import { useTransfersStore } from "@/store/transfers-store";
 import { useAppStore } from "@/store/app-store";
 
 beforeEach(() => {
+  useTransfersStore.setState({ items: [], lastFinished: null });
   addConnectionMock.mockReset();
   updateConnectionMock.mockReset();
   testConnectionMock.mockReset();
-  listBucketsMock.mockReset();
-  listObjectsMock.mockReset();
   toastSuccessMock.mockReset();
   toastErrorMock.mockReset();
 
@@ -54,6 +52,83 @@ function renderCreateModal(onClose = vi.fn()) {
 }
 
 describe("ConnectionFormModal", () => {
+  it("allows draft testing but prevents changing credentials during an active transfer", () => {
+    const initial = {
+      id: "c1", name: "Team", provider: "aws" as const, region: "us-east-1",
+      endpoint: null, access_key_id: "KEY", bucket_filter: null,
+    };
+    useTransfersStore.setState({ items: [{
+      id: "tx", kind: "move", name: "photos", status: "running", started: true,
+      loaded: 0, total: 1, retryProfiles: [initial],
+      params: {
+        srcConnectionId: "c1", srcBucket: "a", dstConnectionId: "c1", dstBucket: "b",
+        moveObjects: [{ srcKey: "photos/a", dstKey: "photos/a", etag: "v1" }],
+      },
+    }] });
+    render(<ConnectionFormModal open onClose={vi.fn()} initial={initial} />);
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Test" })).toBeEnabled();
+    act(() => useTransfersStore.getState().applyProgress("tx", 1, 1, "done"));
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
+  it("reports partial access from the sidebar and restores focus after editing", async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({ connections: [{
+      id: "c1", name: "Team", provider: "aws", region: "us-east-1",
+      endpoint: null, access_key_id: "KEY", bucket_filter: "private,docs",
+    }] });
+    testConnectionMock.mockResolvedValueOnce({ buckets: [
+      { name: "private", error: "AccessDenied" }, { name: "docs", error: null },
+    ] });
+    render(<ConnectionsSidebar />);
+    const menu = screen.getByRole("button", { name: "Connection actions" });
+    await user.click(menu);
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    expect(testConnectionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ bucket_filter: "private,docs", secret_access_key: "" }), "c1",
+    );
+    expect(toastErrorMock).toHaveBeenCalledWith("Team · 1 of 2 accessible", { description: "private" });
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+
+    await user.click(menu);
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    expect(screen.getByLabelText("Name *")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(menu).toHaveFocus();
+  });
+
+  it("ignores a saved test result after the same profile ID is edited", async () => {
+    const user = userEvent.setup();
+    const saved = {
+      id: "c1", name: "Team", provider: "aws" as const, region: "us-east-1",
+      endpoint: null, access_key_id: "KEY", bucket_filter: null,
+    };
+    useAppStore.setState({ connections: [saved] });
+    let finish!: (value: { count: number }) => void;
+    testConnectionMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<ConnectionsSidebar />);
+    await user.click(screen.getByRole("button", { name: "Connection actions" }));
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    act(() => useAppStore.getState().updateConnectionLocal({ ...saved, region: "eu-west-1" }));
+    await act(async () => finish({ count: 2 }));
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    expect(toastErrorMock).not.toHaveBeenCalled();
+  });
+
+  it("dismisses a help popover before the connection form", async () => {
+    const user = userEvent.setup();
+    const { onClose } = renderCreateModal();
+    expect(screen.getByLabelText("Name *")).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "When to use this" }));
+    expect(screen.getByRole("dialog", { name: "When to use this" })).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "When to use this" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it("preserves saved provider settings and clears unsaved credentials on reopen", async () => {
     const user = userEvent.setup();
     const initial = {
@@ -157,33 +232,124 @@ describe("ConnectionFormModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("uses stored credentials path for edit-mode test when secret is blank", async () => {
+  it("tests the edited draft and shows every inaccessible bucket without saving", async () => {
     const user = userEvent.setup();
-    listBucketsMock.mockResolvedValueOnce([
-      { name: "bucket-a", creation_date: null },
-    ]);
-    listObjectsMock.mockResolvedValueOnce({ folders: [], files: [] });
-
     const initial = {
-      id: "conn-1",
-      name: "Existing",
-      provider: "aws" as const,
-      endpoint: null,
-      region: "us-east-1",
-      access_key_id: "AKIA",
-      bucket_filter: null,
+      id: "c1", name: "Existing", provider: "custom" as const, endpoint: "https://old.example.com",
+      region: "us-east-1", access_key_id: "OLD", bucket_filter: null,
     };
-
-    render(<ConnectionFormModal open onClose={() => {}} initial={initial} />);
-
+    testConnectionMock.mockResolvedValueOnce({ buckets: [
+      { name: "photos", error: null },
+      { name: "private", error: "AccessDenied" },
+      { name: "docs", error: null },
+    ] });
+    render(<ConnectionFormModal open onClose={vi.fn()} initial={initial} />);
+    fireEvent.change(screen.getByLabelText("Region *"), { target: { value: "eu-west-1" } });
+    fireEvent.change(screen.getByLabelText("Endpoint *"), { target: { value: "https://new.example.com" } });
+    fireEvent.change(screen.getByLabelText(/Access Key ID/i, { selector: "input" }), { target: { value: "NEW" } });
+    const filter = screen.getByPlaceholderText("my-bucket, another-bucket");
+    await user.type(filter, "photos, private, docs");
     await user.click(screen.getByRole("button", { name: "Test" }));
+    expect(testConnectionMock).toHaveBeenCalledWith({
+      name: "Existing", provider: "custom", endpoint: "https://new.example.com", region: "eu-west-1",
+      access_key_id: "NEW", bucket_filter: "photos, private, docs", secret_access_key: "",
+    }, "c1");
+    const result = await screen.findByRole("alert");
+    expect(result).toHaveTextContent("2 of 3 accessible");
+    expect(result).toHaveTextContent("private · Access denied");
+    expect(result).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Test" })).toHaveFocus();
+    expect(updateConnectionMock).not.toHaveBeenCalled();
+    expect(addConnectionMock).not.toHaveBeenCalled();
+    await user.clear(filter);
+    expect(screen.queryByRole("alert")).toBeNull();
 
-    await waitFor(() => {
-      expect(listBucketsMock).toHaveBeenCalledWith("conn-1");
-      expect(listObjectsMock).toHaveBeenCalledWith("conn-1", "bucket-a", "");
+    await user.type(screen.getByLabelText(/Secret Access Key/i, { selector: "input" }), "changed");
+    testConnectionMock.mockResolvedValueOnce({ count: 1 });
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    expect(testConnectionMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ secret_access_key: "changed", bucket_filter: null }), "c1",
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent("Found 1 bucket");
+  });
+
+  it("keeps R2 at auto, rejects bucket URLs, and preserves jurisdiction when editing", async () => {
+    const user = userEvent.setup();
+    const initial = {
+      id: "r2", name: "Europe", provider: "r2" as const,
+      endpoint: "https://account.eu.r2.cloudflarestorage.com", region: "wrong",
+      access_key_id: "AKIA", bucket_filter: null,
+    };
+    render(<ConnectionFormModal open onClose={vi.fn()} initial={initial} />);
+    const region = screen.getByLabelText("Region *");
+    expect(region).toHaveAttribute("readonly");
+    expect(region).toHaveValue("auto");
+    expect(screen.getByLabelText("Account ID")).toHaveValue("account");
+    await user.type(screen.getByLabelText("Account ID"), "2");
+    const endpoint = screen.getByRole("textbox", { name: /Endpoint/ });
+    expect(endpoint).toHaveValue("https://account2.eu.r2.cloudflarestorage.com");
+    await user.clear(screen.getByLabelText("Account ID"));
+    expect(endpoint).toHaveValue("");
+    await user.type(screen.getByLabelText("Account ID"), "replacement");
+    expect(endpoint).toHaveValue("https://replacement.eu.r2.cloudflarestorage.com");
+    await user.type(endpoint, "/bucket");
+    expect(endpoint).toHaveAttribute("aria-invalid", "true");
+    const test = screen.getByRole("button", { name: "Test" });
+    expect(test).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.change(endpoint, { target: { value: initial.endpoint } });
+    testConnectionMock.mockRejectedValueOnce(new Error("AccessDenied"));
+    await user.click(test);
+    expect(testConnectionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ region: "auto", endpoint: initial.endpoint }), initial.id,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("bucket-scoped");
+  });
+
+  it("tests and saves the same normalized R2 draft after a jurisdiction change", async () => {
+    const user = userEvent.setup();
+    const initial = {
+      id: "c1", name: "R2", provider: "r2" as const, region: "legacy-region",
+      endpoint: "https://old.eu.r2.cloudflarestorage.com", access_key_id: "KEY", bucket_filter: null,
+    };
+    const endpoint = "https://replacement.fedramp.r2.cloudflarestorage.com";
+    testConnectionMock.mockResolvedValueOnce({ count: 2 });
+    updateConnectionMock.mockResolvedValueOnce({ ...initial, region: "auto", endpoint });
+    render(<ConnectionFormModal open onClose={vi.fn()} initial={initial} />);
+    fireEvent.change(screen.getByRole("textbox", { name: /Endpoint/ }), {
+      target: { value: "  https://old.fedramp.r2.cloudflarestorage.com  " },
     });
-    expect(testConnectionMock).not.toHaveBeenCalled();
-    expect(toastSuccessMock).toHaveBeenCalledWith("Found 1 bucket");
+    const account = screen.getByLabelText("Account ID");
+    await user.clear(account);
+    await user.type(account, "replacement");
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Found 2 buckets");
+    const [draft] = testConnectionMock.mock.calls[0];
+    expect(draft).toMatchObject({ endpoint, region: "auto", secret_access_key: "" });
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(updateConnectionMock).toHaveBeenCalledWith(initial.id, draft);
+  });
+
+  it("keeps keyboard and pointer dismissal consistent during a pending test", async () => {
+    const user = userEvent.setup();
+    const { onClose } = renderCreateModal();
+    await user.type(screen.getByLabelText("Name *"), "AWS");
+    await user.type(screen.getByRole("textbox", { name: /Access Key ID/i }), "AKIA");
+    await user.type(screen.getByPlaceholderText("••••••••"), "secret");
+    let finish!: (value: { count: number }) => void;
+    testConnectionMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+    expect(screen.getByLabelText("Name *")).toBeDisabled();
+    await user.keyboard("{Escape}");
+    fireEvent.click(screen.getByRole("dialog").previousElementSibling!);
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => finish({ count: 0 }));
+    expect(screen.getByRole("status")).toHaveTextContent("Found 0 buckets");
+    await user.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("maps backend errors to friendly save toasts", async () => {

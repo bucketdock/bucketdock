@@ -1,7 +1,8 @@
+use std::future::Future;
 use tauri::State;
 
 use crate::connections::{self, Connection, ConnectionInput};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::state::AppState;
 
 #[tauri::command]
@@ -32,120 +33,155 @@ pub async fn delete_connection(id: String, state: State<'_, AppState>) -> Result
     state.delete_connection(&id).await
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum ConnectionTest {
+    Listed { count: usize },
+    Probed { buckets: Vec<BucketProbe> },
+}
+
+#[derive(serde::Serialize)]
+pub struct BucketProbe {
+    name: String,
+    error: Option<String>,
+}
+
+// Reuse only the saved secret. The endpoint, access key, region and filter
+// must come from this draft, even when editing an existing profile.
+async fn resolve_draft(
+    mut input: ConnectionInput,
+    id: Option<&str>,
+    state: &AppState,
+) -> Result<ConnectionInput> {
+    if input.secret_access_key.is_empty() {
+        if let Some(id) = id {
+            input.secret_access_key = state.get_connection(id).await?.secret_access_key;
+        }
+    }
+    connections::validate_input(&input)?;
+    Ok(input)
+}
+
+async fn probe_buckets<F: Future<Output = Result<()>>>(
+    names: Vec<String>,
+    probe: impl Fn(String) -> F,
+) -> Vec<BucketProbe> {
+    let mut buckets = Vec::with_capacity(names.len());
+    for name in names {
+        let error = probe(name.clone()).await.err().map(|e| e.to_string());
+        buckets.push(BucketProbe { name, error });
+    }
+    buckets
+}
+
 #[tauri::command]
 pub async fn test_connection(
     input: ConnectionInput,
-    _state: State<'_, AppState>,
-) -> Result<u32> {
-    connections::validate_input(&input)?;
+    id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ConnectionTest> {
+    let draft = resolve_draft(input, id.as_deref(), &state).await?;
+    let names =
+        connections::parse_bucket_filter(draft.bucket_filter.as_deref().unwrap_or_default());
+    let client = crate::s3::S3Client::from_connection(&crate::s3::ConnectionLike {
+        provider: draft.provider,
+        endpoint: draft.endpoint,
+        region: draft.region,
+        access_key_id: draft.access_key_id,
+        secret_access_key: draft.secret_access_key,
+    })
+    .await?;
 
-    let conn_like = crate::s3::ConnectionLike {
-        provider: input.provider.clone(),
-        endpoint: input.endpoint.clone(),
-        region: input.region.clone(),
-        access_key_id: input.access_key_id.clone(),
-        secret_access_key: input.secret_access_key.clone(),
-    };
-    let client = crate::s3::S3Client::from_connection(&conn_like).await?;
-
-    // If the user pinned the connection to specific buckets, don't call the
-    // account-wide ListBuckets (which scoped tokens cannot do). Instead probe
-    // each named bucket with a head/list and report success on the first one.
-    if let Some(filter) = input.bucket_filter.as_ref() {
-        let names = connections::parse_bucket_filter(filter);
-        if !names.is_empty() {
-            let mut last_err: Option<Error> = None;
-            for name in &names {
-                match client.list_objects(name, "", None).await {
-                    Ok(_) => return Ok(names.len() as u32),
-                    Err(e) => last_err = Some(humanize_s3_error(e, Some(name))),
-                }
-            }
-            return Err(last_err.unwrap_or_else(|| Error::Other("no buckets to test".into())));
-        }
+    if names.is_empty() {
+        let count = client.list_buckets().await?.len();
+        return Ok(ConnectionTest::Listed { count });
     }
-
-    match client.list_buckets().await {
-        Ok(buckets) => Ok(buckets.len() as u32),
-        Err(e) => Err(humanize_s3_error(e, None)),
-    }
-}
-
-/// Wrap a raw S3 error with hints that help the user fix it.
-fn humanize_s3_error(err: Error, bucket: Option<&str>) -> Error {
-    let raw = err.to_string();
-    let lower = raw.to_lowercase();
-
-    let hint = if lower.contains("accessdenied")
-        || lower.contains("not authorized")
-        || lower.contains("forbidden")
-    {
-        Some(
-            "Access denied. If your credentials are scoped to specific buckets, list those bucket names in the Buckets field — scoped tokens cannot call account-wide ListBuckets.",
-        )
-    } else if lower.contains("signaturedoesnotmatch") {
-        Some("Signature mismatch. Double-check the Secret Access Key (and that it has not been pasted with extra whitespace).")
-    } else if lower.contains("invalidaccesskeyid") || lower.contains("invalid access key") {
-        Some("The Access Key ID was rejected by the provider. Re-check it.")
-    } else if lower.contains("nosuchbucket") {
-        match bucket {
-            Some(b) => return Error::Other(format!("Bucket '{}' was not found at this endpoint.", b)),
-            None => Some("Bucket not found."),
-        }
-    } else if lower.contains("dispatch failure")
-        || lower.contains("connectorerror")
-        || lower.contains("dns error")
-        || lower.contains("connection refused")
-        || lower.contains("timed out")
-    {
-        Some("Could not reach the S3 endpoint. Check the endpoint URL, your network, and (for R2) that you used the account endpoint.")
-    } else {
-        None
-    };
-
-    match hint {
-        Some(h) => Error::Other(format!("{} — {}", raw, h)),
-        None => err,
-    }
+    // Scoped keys may not be able to list the account. Check every named
+    // bucket independently, reading only the first page of each.
+    let client = &client;
+    let buckets = probe_buckets(names, |name| async move {
+        client.list_objects(&name, "", None).await.map(|_| ())
+    })
+    .await;
+    Ok(ConnectionTest::Probed { buckets })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::humanize_s3_error;
+    use super::*;
     use crate::error::Error;
+    use std::collections::HashMap;
+    use tokio::sync::Mutex;
 
-    #[test]
-    fn humanizes_access_denied_with_bucket_filter_hint() {
-        let err = Error::S3("AccessDenied: forbidden".into());
-        let out = humanize_s3_error(err, None).to_string();
-        assert!(out.contains("Access denied"));
-        assert!(out.contains("Buckets field"));
+    #[tokio::test]
+    async fn test_draft_reuses_only_the_secret_without_mutating_the_profile() {
+        let saved = Connection {
+            id: "c1".into(),
+            name: "Original".into(),
+            provider: "aws".into(),
+            endpoint: None,
+            region: "us-east-1".into(),
+            access_key_id: "old-key".into(),
+            secret_access_key: "stored".into(),
+            bucket_filter: None,
+        };
+        let state = AppState {
+            connections: Mutex::new(HashMap::from([(saved.id.clone(), saved.into())])),
+            transfers: Mutex::default(),
+            pending_moves: Default::default(),
+        };
+        let mut input = ConnectionInput {
+            name: "Draft".into(),
+            provider: "custom".into(),
+            endpoint: Some("https://storage.example.com".into()),
+            region: "eu-west-1".into(),
+            access_key_id: "new-key".into(),
+            secret_access_key: String::new(),
+            bucket_filter: Some("a,b".into()),
+        };
+        assert!(resolve_draft(input.clone(), None, &state).await.is_err());
+        assert!(resolve_draft(input.clone(), Some("missing"), &state)
+            .await
+            .is_err());
+        let draft = resolve_draft(input.clone(), Some("c1"), &state)
+            .await
+            .unwrap();
+        assert_eq!(draft.secret_access_key, "stored");
+        assert_eq!(draft.endpoint, input.endpoint);
+        assert_eq!(draft.region, input.region);
+        assert_eq!(draft.bucket_filter, input.bucket_filter);
+        assert_eq!(draft.access_key_id, input.access_key_id);
+
+        input.secret_access_key = "replacement".into();
+        let draft = resolve_draft(input.clone(), Some("c1"), &state)
+            .await
+            .unwrap();
+        assert_eq!(draft.secret_access_key, "replacement");
+        input.endpoint = None;
+        assert!(resolve_draft(input, Some("c1"), &state).await.is_err());
+        let saved = state.get_connection("c1").await.unwrap();
+        assert_eq!(saved.name, "Original");
+        assert_eq!(saved.secret_access_key, "stored");
+        assert!(saved.endpoint.is_none());
     }
 
-    #[test]
-    fn humanizes_signature_mismatch() {
-        let err = Error::S3("SignatureDoesNotMatch".into());
-        let out = humanize_s3_error(err, None).to_string();
-        assert!(out.contains("Signature mismatch"));
-        assert!(out.contains("Secret Access Key"));
-    }
-
-    #[test]
-    fn humanizes_missing_bucket_with_bucket_name() {
-        let err = Error::S3("NoSuchBucket".into());
-        let out = humanize_s3_error(err, Some("docs-prod")).to_string();
-        assert!(out.contains("docs-prod"));
-        assert!(out.contains("not found"));
-    }
-
-    #[test]
-    fn leaves_unclassified_errors_unchanged() {
-        let err = Error::S3("totally new provider failure".into());
-        let out = humanize_s3_error(err, None);
-        match out {
-            Error::S3(msg) => assert_eq!(msg, "totally new provider failure"),
-            other => panic!("expected S3 error passthrough, got: {}", other),
-        }
+    #[tokio::test]
+    async fn probe_reports_successes_and_failures_in_input_order() {
+        let names = connections::parse_bucket_filter("one, blocked, three");
+        let buckets = probe_buckets(names, |name| async move {
+            if name == "blocked" {
+                return Err(Error::S3("AccessDenied".into()));
+            }
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            serde_json::to_value(ConnectionTest::Probed { buckets }).unwrap(),
+            serde_json::json!({"buckets": [
+                {"name":"one","error":null},
+                {"name":"blocked","error":"S3 error: AccessDenied"},
+                {"name":"three","error":null}
+            ]})
+        );
     }
 }
-

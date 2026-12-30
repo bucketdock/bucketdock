@@ -40,7 +40,7 @@ Choose **Replace** when prompted.
 
 - Multiple saved connections
 - Providers: AWS S3, Cloudflare R2, Hetzner Object Storage, generic S3-compatible endpoints
-- Connection testing from the UI
+- Test draft settings before saving. A blank secret on an existing connection uses the saved secret. Tests report access to each named bucket.
 - Optional fixed bucket list for scoped credentials
 - Edit and delete connection profiles
 

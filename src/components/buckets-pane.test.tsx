@@ -150,6 +150,13 @@ describe("BucketsPane", () => {
     expect(useAppStore.getState().selectedBucket).toBe("new-bucket");
   });
 
+  it("keeps a ListBuckets network error distinct from a permissions failure", async () => {
+    listBucketsMock.mockRejectedValueOnce(new Error("ListBuckets: dispatch failure"));
+    render(<BucketsPane connectionId="c1" />);
+    expect(await screen.findByText(/couldn't reach the endpoint/i)).toBeVisible();
+    expect(screen.queryByText("These credentials can’t list buckets")).not.toBeInTheDocument();
+  });
+
   it("explains a scoped-credentials error and recovers after retry", async () => {
     const user = userEvent.setup();
     listBucketsMock.mockRejectedValueOnce(

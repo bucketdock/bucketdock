@@ -43,6 +43,7 @@ import { useTransfersStore } from "@/store/transfers-store";
 import { newBatchId, usableEtag } from "@/lib/transfer-plan";
 import { useObjectListings, useTransferRefresh, type ListingState } from "./use-object-listings";
 import { useVisibleTypes } from "./use-visible-types";
+import ConnectionFormModal from "./connection-form-modal";
 import CopyToModal from "@/components/copy-to-modal";
 import { DeleteObjectsDialog } from "@/components/delete-objects-dialog";
 import BucketsPane from "@/components/buckets-pane";
@@ -220,6 +221,7 @@ type ModalState =
   | { type: "delete"; selected: Pick<ObjectInfo, "key" | "size" | "etag">[] }
   | { type: "rename"; key: string; isFolder: boolean; etag: string | null }
   | { type: "newFolder" }
+  | { type: "editConnection" }
   | { type: "copyTo"; keys: string[]; mode: "copy" | "move" }
   | null;
 
@@ -1913,7 +1915,12 @@ export default function ObjectBrowser() {
             <EmptyState
               title="Couldn’t load objects"
               description={<span role="alert" className="break-all">{listing.error}</span>}
-              action={<Button variant="secondary" onClick={hardRefresh}>Retry</Button>}
+              action={
+                <div className="flex gap-2">
+                  <Button variant="secondary" onClick={hardRefresh}>Retry</Button>
+                  <Button onClick={() => setModal({ type: "editConnection" })}>Edit connection</Button>
+                </div>
+              }
             />
           </div>
         ) : visibleSizes.size === 0 ? (
@@ -2109,6 +2116,10 @@ export default function ObjectBrowser() {
           items={buildContextMenuItems(contextMenu)}
           onClose={() => setContextMenu(null)}
         />
+      )}
+
+      {modal?.type === "editConnection" && (
+        <ConnectionFormModal open initial={connection} onClose={() => setModal(null)} />
       )}
 
       {/* ── Delete Modal ── */}

@@ -92,8 +92,12 @@ export function deleteConnection(id: string): Promise<void> {
   return call("delete_connection", { id });
 }
 
-export function testConnection(input: ConnectionInput): Promise<number> {
-  return call("test_connection", { input });
+export type ConnectionTest =
+  | { count: number }
+  | { buckets: { name: string; error: string | null }[] };
+
+export function testConnection(input: ConnectionInput, id?: string): Promise<ConnectionTest> {
+  return call("test_connection", { input, id: id ?? null });
 }
 
 // ── Bucket commands ───────────────────────────────────────────────────────────

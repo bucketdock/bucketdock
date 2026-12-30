@@ -1,3 +1,5 @@
+import type { ConnectionTest } from "./tauri";
+
 /**
  * Map raw errors thrown by the Tauri/S3 backend during the connection-form
  * Test/Save flow to a short, action-focused message. The goal is one line
@@ -10,6 +12,11 @@ export interface FriendlyErrorContext {
   hasBucketFilter: boolean;
 }
 
+// ListBuckets is also named in network and signing failures.
+export function isAccessDenied(message: string): boolean {
+  return /access ?denied|not authorized|forbidden/i.test(message);
+}
+
 export function friendlyConnectionError(
   err: unknown,
   ctx: FriendlyErrorContext,
@@ -17,18 +24,13 @@ export function friendlyConnectionError(
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
 
-  if (
-    lower.includes("accessdenied") ||
-    lower.includes("not authorized") ||
-    lower.includes("forbidden") ||
-    lower.includes("listbuckets")
-  ) {
+  if (isAccessDenied(raw)) {
     return ctx.hasBucketFilter
       ? "Access denied. Check the access key has read access to the listed bucket(s)."
-      : "Access denied. If the key is bucket-scoped, list bucket name(s) in the Buckets field below.";
+      : "Access denied. If the key is bucket-scoped, enter bucket names in the Buckets field.";
   }
   if (lower.includes("signaturedoesnotmatch")) {
-    return "Wrong Secret Access Key. Re-paste it — extra whitespace is the usual cause.";
+    return "Signature mismatch. Check the Secret Access Key, endpoint and region.";
   }
   if (lower.includes("invalidaccesskeyid")) {
     return "Unknown Access Key ID for this provider.";
@@ -51,4 +53,14 @@ export function friendlyConnectionError(
   const firstLine = raw.split("\n", 1)[0]?.trim() ?? raw;
   if (firstLine.length > 200) return firstLine.slice(0, 197) + "…";
   return firstLine;
+}
+
+export function summarizeConnectionTest(result: ConnectionTest) {
+  if ("count" in result) {
+    const summary = `Found ${result.count} bucket${result.count === 1 ? "" : "s"}`;
+    return { summary, failures: [] };
+  }
+  const failures = result.buckets.filter((bucket) => bucket.error !== null);
+  const total = result.buckets.length;
+  return { summary: `${total - failures.length} of ${total} accessible`, failures };
 }

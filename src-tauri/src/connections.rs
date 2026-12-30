@@ -447,10 +447,33 @@ impl<K: Keychain> ConnectionStore<K> {
 /// commas, spaces, semicolons or newlines as separators. Empty entries are
 /// dropped, and surrounding whitespace is trimmed.
 pub fn parse_bucket_filter(raw: &str) -> Vec<String> {
-    raw.split(|c: char| c == ',' || c == ' ' || c == '\n' || c == ';' || c == '\t')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let mut seen = HashSet::new();
+    raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|name| !name.is_empty() && seen.insert(*name))
+        .map(str::to_owned)
         .collect()
+}
+
+// R2 signs requests against the account host. Bucket paths, public URLs and
+// virtual-hosted bucket endpoints cannot be used with path-style addressing.
+fn is_r2_account_endpoint(endpoint: &str) -> bool {
+    // Older saved profiles can have mixed-case hosts. The editor normalizes
+    // these on save, but Test on the sidebar uses the original URL.
+    let host = endpoint
+        .strip_suffix('/')
+        .unwrap_or(endpoint)
+        .to_ascii_lowercase();
+    let Some(account) = host
+        .strip_prefix("https://")
+        .and_then(|host| host.strip_suffix(".r2.cloudflarestorage.com"))
+    else {
+        return false;
+    };
+    let id = account
+        .strip_suffix(".eu")
+        .or_else(|| account.strip_suffix(".fedramp"))
+        .unwrap_or(account);
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
 /// Validate a connection input and return a user-facing error if anything is
@@ -487,6 +510,11 @@ pub fn validate_input(input: &ConnectionInput) -> Result<()> {
                 "Endpoint URL is required for this provider.".into(),
             ));
         }
+        if input.provider == "r2" && !is_r2_account_endpoint(ep) {
+            return Err(Error::Other(
+                "Enter the HTTPS R2 account endpoint without a bucket name or path.".into(),
+            ));
+        }
         if !(ep.starts_with("http://") || ep.starts_with("https://")) {
             return Err(Error::Other(
                 "Endpoint must start with http:// or https://".into(),
@@ -502,7 +530,7 @@ mod tests {
 
     #[test]
     fn parses_bucket_filter_with_mixed_separators() {
-        let parsed = parse_bucket_filter("alpha, beta;gamma\n delta\tepsilon");
+        let parsed = parse_bucket_filter("alpha, beta;gamma\n delta\tepsilon,alpha");
         assert_eq!(parsed, vec!["alpha", "beta", "gamma", "delta", "epsilon"]);
     }
 
@@ -581,10 +609,27 @@ mod tests {
         let mut i = input("r2");
         i.endpoint = None;
         assert!(validate_input(&i).is_err());
-        i.endpoint = Some("not-a-url".into());
-        assert!(validate_input(&i).is_err());
-        i.endpoint = Some("https://abcd.r2.cloudflarestorage.com".into());
-        validate_input(&i).expect("https endpoint should be accepted");
+        for invalid in [
+            "not-a-url",
+            "https://example.com",
+            "https://abcd.r2.cloudflarestorage.com/bucket",
+            "https://bucket.abcd.r2.cloudflarestorage.com",
+            "https://abcd.r2.cloudflarestorage.com.example.com",
+            "http://abcd.r2.cloudflarestorage.com",
+            "https://abcd@other.r2.cloudflarestorage.com",
+        ] {
+            i.endpoint = Some(invalid.into());
+            assert!(validate_input(&i).is_err(), "{invalid}");
+        }
+        for valid in [
+            "https://abcd.r2.cloudflarestorage.com",
+            "https://abcd.eu.r2.cloudflarestorage.com/",
+            "https://abcd.fedramp.r2.cloudflarestorage.com",
+            "https://ABCD.EU.R2.cloudflarestorage.com",
+        ] {
+            i.endpoint = Some(valid.into());
+            validate_input(&i).expect("R2 account endpoint should be accepted");
+        }
     }
 
     #[test]

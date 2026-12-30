@@ -22,12 +22,8 @@ import {
 } from "@/components/ui/context-menu";
 import { useAppStore } from "@/store/app-store";
 import { loadConnectionBuckets, selectListedBucket } from "@/lib/connection-buckets";
-import {
-  isTauri,
-  listBuckets,
-  listObjects,
-  type Connection,
-} from "@/lib/tauri";
+import { isTauri, testConnection, type Connection } from "@/lib/tauri";
+import { friendlyConnectionError, summarizeConnectionTest } from "@/lib/connection-errors";
 import { cn } from "@/lib/cn";
 import { useHydrated } from "@/lib/use-hydrated";
 import ConnectionFormModal from "./connection-form-modal";
@@ -66,7 +62,9 @@ export default function ConnectionsSidebar() {
       const { listen } = await import("@tauri-apps/api/event");
       if (!alive) return;
       unlisten = await listen<string>("menu://action", (event) => {
-        if (event.payload === "file:new_connection") setAddOpen(true);
+        if (event.payload === "file:new_connection" && !document.querySelector('[role="dialog"]')) {
+          setAddOpen(true);
+        }
       });
     })();
     return () => {
@@ -106,6 +104,26 @@ export default function ConnectionsSidebar() {
     setContextMenu({ position: { x: e.clientX, y: e.clientY }, conn });
   }
 
+  async function testSavedConnection(connection: Connection) {
+    const { id, ...fields } = connection;
+    const current = () => useAppStore.getState().connections.includes(connection);
+    try {
+      const result = await testConnection({ ...fields, secret_access_key: "" }, id);
+      if (!current()) return;
+      const { summary, failures } = summarizeConnectionTest(result);
+      const message = `${connection.name} · ${summary}`;
+      if (failures.length) {
+        toast.error(message, { description: failures.map(({ name }) => name).join(", ") });
+      } else {
+        toast.success(message);
+      }
+    } catch (error) {
+      if (!current()) return;
+      const reason = friendlyConnectionError(error, { hasBucketFilter: !!fields.bucket_filter });
+      toast.error(`${connection.name} · ${reason}`);
+    }
+  }
+
   const contextItems: ContextMenuItem[] = contextMenu
     ? [
         {
@@ -116,23 +134,7 @@ export default function ConnectionsSidebar() {
         {
           label: "Test",
           icon: <Wifi className="w-3.5 h-3.5" />,
-          onClick: () => {
-            const id = contextMenu.conn.id;
-            listBuckets(id)
-              .then(async (list) => {
-                if (list.length > 0) {
-                  await listObjects(id, list[0].name, "");
-                }
-                toast.success(
-                  `Found ${list.length} bucket${list.length !== 1 ? "s" : ""}`,
-                );
-              })
-              .catch((err: unknown) =>
-                toast.error(
-                  `Test failed: ${err instanceof Error ? err.message : String(err)}`,
-                ),
-              );
-          },
+          onClick: () => void testSavedConnection(contextMenu.conn),
         },
         {
           label: "Delete",
@@ -206,6 +208,7 @@ export default function ConnectionsSidebar() {
                     aria-label="Connection actions"
                     onClick={(e) => {
                       e.stopPropagation();
+                      e.currentTarget.focus();
                       const rect = (
                         e.currentTarget as HTMLElement
                       ).getBoundingClientRect();
@@ -214,7 +217,7 @@ export default function ConnectionsSidebar() {
                         conn,
                       });
                     }}
-                    className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 text-neutral-500 dark:text-neutral-400 transition-opacity"
+                    className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 text-neutral-500 dark:text-neutral-400 transition-opacity"
                   >
                     <MoreHorizontal className="w-3.5 h-3.5" />
                   </button>
