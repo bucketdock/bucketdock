@@ -53,32 +53,6 @@ pub async fn list_objects(
 }
 
 #[tauri::command]
-pub async fn upload_file(
-    connection_id: String,
-    bucket: String,
-    key: String,
-    local_path: String,
-    state: State<'_, AppState>,
-) -> Result<()> {
-    let conn = state.get_connection(&connection_id).await?;
-    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.upload_file(&bucket, &key, &local_path).await
-}
-
-#[tauri::command]
-pub async fn download_file(
-    connection_id: String,
-    bucket: String,
-    key: String,
-    local_path: String,
-    state: State<'_, AppState>,
-) -> Result<()> {
-    let conn = state.get_connection(&connection_id).await?;
-    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.download_file(&bucket, &key, &local_path).await
-}
-
-#[tauri::command]
 pub async fn create_folder(
     connection_id: String,
     bucket: String,
@@ -115,32 +89,6 @@ pub async fn get_presigned_url(
     let conn = state.get_connection(&connection_id).await?;
     let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
     client.presign_get(&bucket, &key, expires_secs).await
-}
-
-#[tauri::command]
-pub async fn upload_folder(
-    connection_id: String,
-    bucket: String,
-    prefix: String,
-    local_dir: String,
-    state: State<'_, AppState>,
-) -> Result<(u64, u64)> {
-    let conn = state.get_connection(&connection_id).await?;
-    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.upload_folder(&bucket, &prefix, &local_dir).await
-}
-
-#[tauri::command]
-pub async fn download_folder(
-    connection_id: String,
-    bucket: String,
-    prefix: String,
-    local_dir: String,
-    state: State<'_, AppState>,
-) -> Result<(u64, u64)> {
-    let conn = state.get_connection(&connection_id).await?;
-    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.download_folder(&bucket, &prefix, &local_dir).await
 }
 
 #[tauri::command]
@@ -190,7 +138,7 @@ pub async fn list_keys_under(
 ) -> Result<Vec<ObjectInfo>> {
     let conn = state.get_connection(&connection_id).await?;
     let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.list_keys_under(&bucket, &prefix).await
+    client.list_all_keys(&bucket, &prefix).await
 }
 
 /// Check the complete set of proposed outputs before enqueueing any writes.

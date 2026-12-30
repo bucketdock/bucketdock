@@ -66,23 +66,6 @@ describe("delete / mutate commands target the correct backend", () => {
     });
   });
 
-  it("uploadFile and downloadFile keep the local path argument distinct", async () => {
-    await tauri.uploadFile("c", "b", "k", "/tmp/local");
-    expect(invokeMock).toHaveBeenLastCalledWith("upload_file", {
-      connectionId: "c",
-      bucket: "b",
-      key: "k",
-      localPath: "/tmp/local",
-    });
-    await tauri.downloadFile("c", "b", "k", "/tmp/dst");
-    expect(invokeMock).toHaveBeenLastCalledWith("download_file", {
-      connectionId: "c",
-      bucket: "b",
-      key: "k",
-      localPath: "/tmp/dst",
-    });
-  });
-
   it("tracked transfers carry a dedicated transferId", async () => {
     await tauri.uploadFileTracked("c", "b", "k", "/tmp/x", "tx-1");
     expect(invokeMock).toHaveBeenLastCalledWith("upload_file_tracked", {
@@ -91,6 +74,15 @@ describe("delete / mutate commands target the correct backend", () => {
       key: "k",
       localPath: "/tmp/x",
       transferId: "tx-1",
+    });
+    await tauri.downloadFileTracked("c", "b", "k", "folder/k", "tx-3", "/tmp/dst");
+    expect(invokeMock).toHaveBeenLastCalledWith("download_file_tracked", {
+      connectionId: "c",
+      bucket: "b",
+      key: "k",
+      localPath: "folder/k",
+      transferId: "tx-3",
+      downloadRoot: "/tmp/dst",
     });
     const objects = [{ srcKey: "k1", dstKey: "k2", etag: "v1" }];
     await tauri.transferObjectsTracked("c1", "b1", "c2", "b2", objects, true, "tx-2");

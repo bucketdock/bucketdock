@@ -12,19 +12,6 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{Error, Result};
 
-/// Keep the selected folder name when downloading a subtree.
-pub(crate) fn folder_path(prefix: &str, key: &str) -> Result<String> {
-    let folder = prefix
-        .strip_suffix('/')
-        .and_then(|path| path.rsplit('/').next())
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| Error::Other("Select a folder to download.".into()))?;
-    let suffix = key
-        .strip_prefix(prefix)
-        .ok_or_else(|| Error::Other("Object is outside the selected folder.".into()))?;
-    Ok(format!("{folder}/{suffix}"))
-}
-
 fn destination<'a>(local_path: &'a str, root: Option<&str>) -> io::Result<(OwnedFd, &'a str)> {
     let invalid = || io::Error::new(ErrorKind::InvalidInput, "Unsafe download path");
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -262,8 +249,7 @@ mod tests {
     async fn keeps_distinct_selected_folder_roots() {
         let dir = tempdir().unwrap();
         for folder in ["site-a", "site-b"] {
-            let prefix = format!("archive/{folder}/");
-            let relative = folder_path(&prefix, &format!("{prefix}docs/index.html")).unwrap();
+            let relative = format!("{folder}/docs/index.html");
             let mut events = Vec::new();
             let bytes = Download::start(&relative, dir.path().to_str())
                 .unwrap()
@@ -277,8 +263,6 @@ mod tests {
             let target = dir.path().join(folder).join("docs/index.html");
             assert_eq!(fs::read(target).unwrap(), b"content");
         }
-        assert!(folder_path("archive/site-a/", "archive/site-b/file").is_err());
-        assert!(folder_path("archive", "archive/file").is_err());
     }
 
     #[tokio::test]

@@ -304,35 +304,8 @@ impl S3Client {
     }
 
     // -----------------------------------------------------------------------
-    // Upload / download
+    // Download
     // -----------------------------------------------------------------------
-
-    pub async fn upload_file(&self, bucket: &str, key: &str, local_path: &str) -> Result<()> {
-        use aws_sdk_s3::primitives::ByteStream;
-        use std::path::Path;
-
-        let body = ByteStream::from_path(Path::new(local_path))
-            .await
-            .map_err(fmt_sdk_err)?;
-
-        self.client
-            .put_object()
-            .bucket(bucket)
-            .key(key)
-            .body(body)
-            .send()
-            .await
-            .map_err(fmt_sdk_err)?;
-
-        Ok(())
-    }
-
-    pub async fn download_file(&self, bucket: &str, key: &str, local_path: &str) -> Result<()> {
-        let destination = crate::downloads::Download::start(local_path, None)?;
-        self.download_with_progress(bucket, key, destination, |_, _| {})
-            .await?;
-        Ok(())
-    }
 
     pub async fn download_with_progress(
         &self,
@@ -432,83 +405,6 @@ impl S3Client {
         }
 
         Ok(all)
-    }
-
-    // -----------------------------------------------------------------------
-    // Folder upload / download / delete
-    // -----------------------------------------------------------------------
-
-    pub async fn upload_folder(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        local_dir: &str,
-    ) -> Result<(u64, u64)> {
-        use aws_sdk_s3::primitives::ByteStream;
-        use walkdir::WalkDir;
-
-        let mut file_count: u64 = 0;
-        let mut total_bytes: u64 = 0;
-
-        for entry in WalkDir::new(local_dir).into_iter().filter_map(|e| e.ok()) {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let rel = path
-                .strip_prefix(local_dir)
-                .map_err(fmt_sdk_err)?
-                .to_string_lossy()
-                .replace('\\', "/");
-
-            let key = format!("{}{}", prefix, rel);
-            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
-
-            let body = ByteStream::from_path(path)
-                .await
-                .map_err(fmt_sdk_err)?;
-
-            self.client
-                .put_object()
-                .bucket(bucket)
-                .key(&key)
-                .body(body)
-                .send()
-                .await
-                .map_err(fmt_sdk_err)?;
-
-            file_count += 1;
-            total_bytes += size;
-        }
-
-        Ok((file_count, total_bytes))
-    }
-
-    pub async fn download_folder(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        local_dir: &str,
-    ) -> Result<(u64, u64)> {
-        let objects = self.list_all_keys(bucket, prefix).await?;
-        let mut file_count: u64 = 0;
-        let mut total_bytes: u64 = 0;
-
-        for obj in &objects {
-            let key = &obj.key;
-            if key.ends_with('/') {
-                continue;
-            }
-            let relative = crate::downloads::folder_path(prefix, key)?;
-            let destination = crate::downloads::Download::start(&relative, Some(local_dir))?;
-            let size = self
-                .download_with_progress(bucket, key, destination, |_, _| {})
-                .await?;
-            file_count += 1;
-            total_bytes += size;
-        }
-
-        Ok((file_count, total_bytes))
     }
 
     // -----------------------------------------------------------------------
@@ -803,16 +699,6 @@ impl S3Client {
                 .await;
         }
         result
-    }
-
-    // -----------------------------------------------------------------------
-    // Folder rename / move (same bucket) and cross-bucket folder copy
-    // -----------------------------------------------------------------------
-
-    /// List every (full) key under `prefix` for use by callers that want to
-    /// enumerate folder contents (e.g. to fan out copy transfers).
-    pub async fn list_keys_under(&self, bucket: &str, prefix: &str) -> Result<Vec<ObjectInfo>> {
-        self.list_all_keys(bucket, prefix).await
     }
 
     // -----------------------------------------------------------------------

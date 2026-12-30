@@ -117,24 +117,6 @@ export function listObjects(
   });
 }
 
-export function uploadFile(
-  connectionId: string,
-  bucket: string,
-  key: string,
-  localPath: string,
-): Promise<void> {
-  return call("upload_file", { connectionId, bucket, key, localPath });
-}
-
-export function downloadFile(
-  connectionId: string,
-  bucket: string,
-  key: string,
-  localPath: string,
-): Promise<void> {
-  return call("download_file", { connectionId, bucket, key, localPath });
-}
-
 export function createFolder(
   connectionId: string,
   bucket: string,
@@ -167,15 +149,6 @@ export function getPresignedUrl(
   });
 }
 
-export function uploadFolder(
-  connectionId: string,
-  bucket: string,
-  prefix: string,
-  localDir: string,
-): Promise<[number, number]> {
-  return call("upload_folder", { connectionId, bucket, prefix, localDir });
-}
-
 /**
  * Recursively enumerate every regular file under a local directory. Used by
  * the folder upload flow to fan out into the per-file transfer queue so each
@@ -188,14 +161,6 @@ export interface LocalFileEntry {
 }
 export function walkLocalFiles(localDir: string): Promise<LocalFileEntry[]> {
   return call("walk_local_files", { localDir });
-}
-export function downloadFolder(
-  connectionId: string,
-  bucket: string,
-  prefix: string,
-  localDir: string,
-): Promise<[number, number]> {
-  return call("download_folder", { connectionId, bucket, prefix, localDir });
 }
 export function renamePrefix(
   connectionId: string,
@@ -289,10 +254,6 @@ export function updateObjectMetadata(
 }
 
 // ── Tracked transfer commands ────────────────────────────────────────────────
-//
-// These mirror the simple upload/download/copy commands but accept a
-// `transferId` so the backend can emit `transfer://progress` events and the
-// transfer can be cancelled via `cancelTransfer(transferId)`.
 
 export function uploadFileTracked(
   connectionId: string,
