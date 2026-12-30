@@ -42,7 +42,8 @@ import {
 } from "@/lib/tauri";
 import { useAppStore } from "@/store/app-store";
 import { useTransfersStore } from "@/store/transfers-store";
-import { usableEtag } from "@/lib/transfer-plan";
+import { newBatchId, usableEtag } from "@/lib/transfer-plan";
+import { useTransferRefresh } from "./use-object-listings";
 import { fileExtension, s3DefaultContentType } from "@/lib/mime";
 import CopyToModal from "@/components/copy-to-modal";
 import { DeleteObjectsDialog } from "@/components/delete-objects-dialog";
@@ -608,51 +609,7 @@ export default function ObjectBrowser() {
     return () => { fetchTokenRef.current = null; };
   }, [loadListing]);
 
-  // Refresh only the visible branches changed by a completed transfer.
-  React.useEffect(() => {
-    if (!connId || !bucket) return;
-    let lastSeenDone = new Set(
-      useTransfersStore
-        .getState()
-        .items.filter((t) => t.status !== "running" && t.status !== "queued")
-        .map((t) => t.id),
-    );
-    const unsub = useTransfersStore.subscribe((state) => {
-      const changedKeys: string[] = [];
-      const nextSeen = new Set<string>();
-      for (const t of state.items) {
-        if (t.status === "running" || t.status === "queued") continue;
-        nextSeen.add(t.id);
-        if (lastSeenDone.has(t.id)) continue;
-        const { kind, params } = t;
-        if (kind === "move") {
-          const source = params.srcConnectionId === connId && params.srcBucket === bucket;
-          const destination = params.dstConnectionId === connId && params.dstBucket === bucket;
-          for (const item of params.moveObjects ?? []) {
-            if (source && item.srcKey.startsWith(prefix)) changedKeys.push(item.srcKey);
-            if (destination && item.dstKey.startsWith(prefix)) changedKeys.push(item.dstKey);
-          }
-        } else if (kind === "delete" && params.connectionId === connId && params.bucket === bucket) {
-          // A cancelled or failed batch can still have deleted earlier keys.
-          for (const { key } of params.deleteObjects ?? []) {
-            if (key.startsWith(prefix)) changedKeys.push(key);
-          }
-        } else if (t.status === "done") {
-          if (kind === "upload" && params.connectionId === connId &&
-              params.bucket === bucket && params.key?.startsWith(prefix)) {
-            changedKeys.push(params.key);
-          }
-          if (kind === "copy" && params.dstConnectionId === connId &&
-              params.dstBucket === bucket && params.dstKey?.startsWith(prefix)) {
-            changedKeys.push(params.dstKey);
-          }
-        }
-      }
-      lastSeenDone = nextSeen;
-      if (changedKeys.length) softRefresh(changedKeys);
-    });
-    return unsub;
-  }, [connId, bucket, prefix, softRefresh]);
+  useTransferRefresh(connId, bucket, prefix, softRefresh);
 
   // ── Derived ────────────────────────────────────────────────────────────────
 
@@ -760,6 +717,24 @@ export default function ObjectBrowser() {
     });
   }
 
+  const queueFiles = React.useCallback((paths: string[]) => {
+    if (!connId || !bucket || !isCurrentLocation()) return;
+    const { enqueueUpload } = useTransfersStore.getState();
+    const batchId = newBatchId(paths.length);
+    for (const localPath of paths) {
+      const name = fileBasename(localPath);
+      enqueueUpload({
+        batchId,
+        connectionId: connId,
+        bucket,
+        key: prefix + name,
+        localPath,
+        name,
+        subtitle: `${bucket}/${prefix}${name}`,
+      });
+    }
+  }, [connId, bucket, prefix, isCurrentLocation]);
+
   // ── Drag & drop ────────────────────────────────────────────────────────────
 
   React.useEffect(() => {
@@ -785,23 +760,10 @@ export default function ObjectBrowser() {
       unlistenDrop = await listen<{
         paths: string[];
         position: { x: number; y: number };
-      }>("tauri://drag-drop", async (event) => {
+      }>("tauri://drag-drop", (event) => {
         setIsDragOver(false);
-        if (!mounted || !isCurrentLocation() || document.querySelector('[role="dialog"]')) return;
-        if (!connId || !bucket) return;
-
-        const enqueueUpload = useTransfersStore.getState().enqueueUpload;
-        for (const filePath of event.payload.paths) {
-          const name = fileBasename(filePath);
-          enqueueUpload({
-            connectionId: connId,
-            bucket,
-            key: prefix + name,
-            localPath: filePath,
-            name,
-            subtitle: `${bucket}/${prefix}${name}`,
-          });
-        }
+        if (!mounted || document.querySelector('[role="dialog"]')) return;
+        queueFiles(event.payload.paths);
       });
       if (!mounted) unlistenDrop();
     })();
@@ -812,7 +774,7 @@ export default function ObjectBrowser() {
       unlistenLeave?.();
       unlistenDrop?.();
     };
-  }, [connId, bucket, prefix, isCurrentLocation]);
+  }, [queueFiles]);
 
   // ── Selection helpers ──────────────────────────────────────────────────────
   //
@@ -929,20 +891,7 @@ export default function ObjectBrowser() {
     if (!connId || !bucket) return;
     const { open: dialogOpen } = await import("@tauri-apps/plugin-dialog");
     const result = await dialogOpen({ multiple: true });
-    if (!result || !isCurrentLocation()) return;
-    const paths = Array.isArray(result) ? result : [result];
-    const enqueueUpload = useTransfersStore.getState().enqueueUpload;
-    for (const filePath of paths) {
-      const name = fileBasename(filePath);
-      enqueueUpload({
-        connectionId: connId,
-        bucket,
-        key: prefix + name,
-        localPath: filePath,
-        name,
-        subtitle: `${bucket}/${prefix}${name}`,
-      });
-    }
+    if (result) queueFiles(Array.isArray(result) ? result : [result]);
   };
 
   const handleUploadFolder = async () => {
@@ -973,9 +922,11 @@ export default function ObjectBrowser() {
       return;
     }
     const enqueueUpload = useTransfersStore.getState().enqueueUpload;
+    const batchId = newBatchId(entries.length);
     for (const entry of entries) {
       const key = folderPrefix + entry.relative_path;
       enqueueUpload({
+        batchId,
         connectionId: connId,
         bucket,
         key,
@@ -1134,8 +1085,10 @@ export default function ObjectBrowser() {
       }
       // Queue only after the entire selection passes validation. Rust enforces
       // containment and an atomic no-overwrite check on the actual volume.
+      const batchId = newBatchId(files.length);
       for (const file of files) {
         enqueue({
+          batchId,
           ...file,
           connectionId: connId,
           bucket,
@@ -2446,7 +2399,6 @@ export default function ObjectBrowser() {
           keys={modal.keys}
           sourceEtags={visibleEtags}
           mode={modal.mode}
-          onCompleted={() => softRefresh()}
         />
       )}
     </div>

@@ -44,13 +44,14 @@ const enqueueUploadMock = vi.fn();
 const enqueueDownloadMock = vi.fn();
 const enqueueDeleteMock = vi.fn();
 const subscribeMock = vi.fn();
+let pendingItems: { batchId: string; status: string }[] = [];
 vi.mock("@/store/transfers-store", () => ({
   useTransfersStore: Object.assign(
     (selector: (s: { enqueueUpload: () => void }) => unknown) =>
       selector({ enqueueUpload: enqueueUploadMock }),
     {
       getState: () => ({
-        items: [],
+        items: pendingItems,
         enqueueUpload: enqueueUploadMock,
         enqueueDownload: enqueueDownloadMock,
         enqueueCopy: () => {},
@@ -114,6 +115,7 @@ function seedStore(prefix = "") {
 }
 
 beforeEach(() => {
+  pendingItems = [];
   listObjectsMock.mockReset();
   getObjectMetadataMock.mockReset();
   renameObjectMock.mockReset();
@@ -178,15 +180,26 @@ beforeEach(() => {
   );
 });
 
+function finishUpload(key: string, batchId?: string, status = "done") {
+  const listener = subscribeMock.mock.lastCall![0];
+  const lastFinished = {
+    id: key, kind: "upload", status, batchId,
+    params: { connectionId: "c1", bucket: "my-bucket", key },
+  };
+  listener({ lastFinished }, { lastFinished: null });
+}
+
 // Model an unrelated upload finishing while the browser is still open.
 async function refreshInBackground() {
-  const listener = subscribeMock.mock.lastCall![0];
-  await act(async () => {
-    listener({ items: [{
-      id: "upload", kind: "upload", status: "done",
-      params: { connectionId: "c1", bucket: "my-bucket", key: "other.jpg" },
-    }] });
-  });
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      finishUpload("other.jpg");
+      await vi.advanceTimersByTimeAsync(200);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
 }
 
 describe("folderDisplayName", () => {
@@ -519,6 +532,9 @@ describe("ObjectBrowser upload split button", () => {
     await user.click(screen.getByTestId("upload-files"));
 
     await waitFor(() => expect(enqueueUploadMock).toHaveBeenCalledTimes(2));
+    const batch = enqueueUploadMock.mock.calls[0][0].batchId;
+    expect(batch).toBeTruthy();
+    expect(enqueueUploadMock.mock.calls[1][0].batchId).toBe(batch);
     expect(enqueueUploadMock.mock.calls[0][0]).toMatchObject({
       connectionId: "c1",
       bucket: "my-bucket",
@@ -530,6 +546,24 @@ describe("ObjectBrowser upload split button", () => {
       key: "b.txt",
       localPath: "/Users/me/b.txt",
     });
+  });
+
+  it("groups picked files even when the webview lacks randomUUID", async () => {
+    vi.stubGlobal("crypto", {});
+    try {
+      const user = userEvent.setup();
+      dialogOpenMock.mockResolvedValueOnce(["/a.txt", "/b.txt"]);
+      render(<ObjectBrowser />);
+      await user.click(await screen.findByTestId("upload-button"));
+      await user.click(screen.getByTestId("upload-files"));
+
+      await waitFor(() => expect(enqueueUploadMock).toHaveBeenCalledTimes(2));
+      const [first, second] = enqueueUploadMock.mock.calls;
+      expect(first[0].batchId).toBeTruthy();
+      expect(second[0].batchId).toBe(first[0].batchId);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("walks a picked folder and queues each contained file with progress totals", async () => {
@@ -1564,3 +1598,18 @@ describe("ObjectBrowser row layout", () => {
     expect(cells.length).toBeGreaterThan(0);
   });
 });
+
+  it("refreshes once when storage may have accepted interrupted writes", async () => {
+    render(<ObjectBrowser />);
+    await screen.findByText("report.pdf");
+    listObjectsMock.mockClear();
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        finishUpload("a.txt", "batch", "cancelled");
+        finishUpload("b.txt", "batch", "failed");
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(listObjectsMock.mock.calls).toEqual([["c1", "my-bucket", ""]]);
+    } finally { vi.useRealTimers(); }
+  });

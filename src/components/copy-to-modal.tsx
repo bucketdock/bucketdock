@@ -31,6 +31,7 @@ import { endpointIdentity, targetKey, type CopyTarget } from "@/lib/copy-targets
 import {
   checkedObjects,
   hasConflict,
+  newBatchId,
   planTransfer,
   resolveConflicts,
   type TransferGroup,
@@ -46,9 +47,6 @@ export interface CopyToModalProps {
   keys: string[];
   sourceEtags?: ReadonlyMap<string, string | null>;
   mode?: "copy" | "move";
-  /** Fired right after the queue has been populated, so the caller can
-   *  refresh its view. Move-completion deletes happen asynchronously. */
-  onCompleted?: () => void;
 }
 
 interface TreeNode {
@@ -78,7 +76,6 @@ function CopySession({
   keys,
   sourceEtags,
   mode = "copy",
-  onCompleted,
 }: CopyToModalProps) {
   const connections = useAppStore((s) => s.connections);
   const enqueueCopy = useTransfersStore((s) => s.enqueueCopy);
@@ -338,8 +335,10 @@ function CopySession({
           subtitle: `${srcBucket} → ${dstBucket}/${groups.length === 1 ? groups[0].target : selectedPrefix}`,
         });
       } else {
+        const batchId = newBatchId(objects.length);
         for (const { srcKey, dstKey, etag, sourceFolder } of objects) {
           enqueueCopy({
+            batchId,
             ...location, srcKey, dstKey, etag, sourceFolder,
             name: srcKey.split("/").filter(Boolean).pop() ?? srcKey,
             subtitle: `${srcBucket}/${srcKey} → ${dstBucket}/${dstKey}`,
@@ -347,7 +346,6 @@ function CopySession({
         }
       }
       toast.success(`Queued ${objects.length} object${objects.length === 1 ? "" : "s"} to ${mode}.`);
-      onCompleted?.();
       close();
     } catch (err) {
       if (active()) toast.error(err instanceof Error ? err.message : String(err));

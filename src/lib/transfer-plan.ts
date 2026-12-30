@@ -5,6 +5,10 @@ export function newTransferId(): string {
   return globalThis.crypto?.randomUUID?.() ?? `tx-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+export function newBatchId(count: number) {
+  return count > 1 ? newTransferId() : undefined;
+}
+
 export interface TransferGroup {
   source: string;
   target: string;
