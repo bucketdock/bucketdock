@@ -180,7 +180,7 @@ If a connection was created before native Keychain persistence was enabled, edit
 ### Prerequisites
 
 - macOS
-- Node.js 22.24+ (22.x), 24.24+ (24.x), or 26.15.1+
+- Node.js 26.15.1 or a later 26.x release to match CI. See [package.json](package.json) for all supported versions.
 - pnpm 10.34.10 (pinned in `package.json`)
 - Rust 1.94.1+ (required by the AWS SDK)
 - Tauri prerequisites for macOS
@@ -241,10 +241,12 @@ pnpm check
 
 This installs dependencies from the frozen lockfile and runs the same frontend
 and backend commands as GitHub's smoke workflow. The local `scripts/check.sh`
-groups them into one command; GitHub shows each check as a separate named step.
-Any failed check stops the command with a nonzero exit code. Run this on macOS
-with the project's pinned pnpm version, Node 22, Rust, and Xcode command-line
-tools installed.
+groups them into one command. GitHub shows each check as a separate named step.
+Any failed check stops the command with a nonzero exit code.
+
+The smoke and release workflows both use Node.js `^26.15.1` and the pnpm version
+pinned in `package.json`. Run the checks on macOS with Rust and the Xcode
+command-line tools installed.
 
 For changes to dependencies, build configuration, Rust, packaging, or workflows,
 run the full release check instead:
