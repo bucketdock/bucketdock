@@ -32,7 +32,7 @@ pub fn run() {
             .build(),
         )?;
       }
-      let (state, credential_warning) = state::AppState::new().expect("init state");
+      let (state, credential_warning) = state::AppState::new();
       app.manage(state);
       if let Some(message) = credential_warning {
           use tauri_plugin_dialog::{DialogExt, MessageDialogKind};

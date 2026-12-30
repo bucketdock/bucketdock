@@ -1,37 +1,38 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
-use crate::connections::{self, Connection, ConnectionInput, ConnectionStore};
+use crate::connections::{Connection, ConnectionInput, ConnectionStore};
 use crate::error::{Error, Result};
 
 pub struct AppState {
     pub connections: Mutex<HashMap<String, Connection>>,
-    #[allow(dead_code)]
-    pub data_dir: PathBuf,
     /// In-flight transfers keyed by transfer id. Used by the transfer queue
     /// to cancel running uploads/downloads/copies.
     pub transfers: Mutex<HashMap<String, AbortHandle>>,
 }
 
-fn connections_to_map(with_secrets: Vec<Connection>) -> HashMap<String, Connection> {
-    with_secrets
-        .into_iter()
-        .map(|c| (c.id.clone(), c))
-        .collect()
-}
-
 impl AppState {
-    pub fn new() -> Result<(Self, Option<&'static str>)> {
-        let data_dir = connections::data_dir();
-        let (list, warning) = ConnectionStore::open().load()?;
+    pub fn new() -> (Self, Option<&'static str>) {
+        Self::from_connections(ConnectionStore::open().and_then(|mut store| store.load()))
+    }
+
+    fn from_connections(
+        loaded: Result<(Vec<Connection>, Option<&'static str>)>,
+    ) -> (Self, Option<&'static str>) {
+        // Every mutation re-reads and validates the original file under lock
+        // before it can replace any connection, even after startup failed.
+        let (list, warning) = loaded.unwrap_or_else(|_| {
+            let message = "BucketDock could not load connections.json. Check the file and its \
+                           permissions in Application Support/BucketDock, then reopen the app.";
+            (Vec::new(), Some(message))
+        });
+        let connections = list.into_iter().map(|c| (c.id.clone(), c)).collect();
         let state = Self {
-            connections: Mutex::new(connections_to_map(list)),
-            data_dir,
+            connections: Mutex::new(connections),
             transfers: Mutex::new(HashMap::new()),
         };
-        Ok((state, warning))
+        (state, warning)
     }
 
     // Serialize the entire read/modify/write of both stores. Update the cache
@@ -42,14 +43,14 @@ impl AppState {
         input: ConnectionInput,
     ) -> Result<Connection> {
         let mut connections = self.connections.lock().await;
-        let conn = ConnectionStore::open().save(id, input)?;
+        let conn = ConnectionStore::open()?.save(id, input)?;
         connections.insert(conn.id.clone(), conn.clone());
         Ok(conn)
     }
 
     pub async fn delete_connection(&self, id: &str) -> Result<()> {
         let mut connections = self.connections.lock().await;
-        ConnectionStore::open().delete(id)?;
+        ConnectionStore::open()?.delete(id)?;
         connections.remove(id);
         Ok(())
     }
@@ -65,9 +66,9 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::{connections_to_map, AppState};
+    use super::AppState;
     use crate::connections::Connection;
-    use tokio::sync::Mutex;
+    use crate::error::Error;
 
     fn conn(id: &str, name: &str) -> Connection {
         Connection {
@@ -82,21 +83,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn connections_to_map_keeps_last_entry_for_duplicate_ids() {
-        let map = connections_to_map(vec![conn("c1", "Old"), conn("c1", "New")]);
-        assert_eq!(map.len(), 1);
-        assert_eq!(map.get("c1").map(|c| c.name.as_str()), Some("New"));
+    #[tokio::test]
+    async fn invalid_settings_start_with_a_warning_and_no_active_profiles() {
+        let (state, warning) = AppState::from_connections(Err(Error::Other("invalid".into())));
+        assert!(warning.unwrap().contains("connections.json"));
+        assert!(state.connections.lock().await.is_empty());
     }
 
     #[tokio::test]
-    async fn get_connection_returns_cloned_connection() {
-        let state = AppState {
-            connections: Mutex::new(connections_to_map(vec![conn("c1", "Primary")])),
-            data_dir: std::env::temp_dir(),
-            transfers: Mutex::new(std::collections::HashMap::new()),
-        };
-
+    async fn keychain_warning_keeps_available_connections() {
+        let loaded = Ok((vec![conn("c1", "Primary")], Some("Migration failed")));
+        let (state, warning) = AppState::from_connections(loaded);
+        assert_eq!(warning, Some("Migration failed"));
         let got = state
             .get_connection("c1")
             .await
@@ -107,12 +105,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_connection_reports_not_found_with_connection_context() {
-        let state = AppState {
-            connections: Mutex::new(std::collections::HashMap::new()),
-            data_dir: std::env::temp_dir(),
-            transfers: Mutex::new(std::collections::HashMap::new()),
-        };
-
+        let (state, _) = AppState::from_connections(Ok((Vec::new(), None)));
         let err = state
             .get_connection("missing")
             .await

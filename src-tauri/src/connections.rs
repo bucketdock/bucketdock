@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -29,16 +29,10 @@ pub struct ConnectionInput {
     pub bucket_filter: Option<String>,
 }
 
-pub fn data_dir() -> PathBuf {
+fn metadata_path() -> Result<PathBuf> {
     let dir = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("BucketDock");
-    std::fs::create_dir_all(&dir).ok();
-    dir
-}
-
-pub fn metadata_path() -> PathBuf {
-    data_dir().join("connections.json")
+        .ok_or_else(|| Error::Other("Could not locate Application Support.".into()))?;
+    Ok(dir.join("BucketDock").join("connections.json"))
 }
 
 pub fn keychain_service() -> &'static str {
@@ -114,19 +108,39 @@ impl Keychain for SystemKeychain {
     }
 }
 
-fn load_metadata_from(path: &Path) -> Result<Vec<Connection>> {
+// Keep the recovery revision on disk only. Older files lack this field.
+#[derive(Deserialize, Serialize)]
+struct StoredConnection {
+    #[serde(flatten)]
+    connection: Connection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_revision: Option<String>,
+}
+
+fn load_metadata_from(path: &Path) -> Result<Vec<StoredConnection>> {
     let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // Preserve existing links when their target is temporarily unavailable.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            return Ok(Vec::new());
+        }
         Err(e) => return Err(e.into()),
     };
-    let list: Vec<Connection> = serde_json::from_str(&content)?;
-    // A damaged record must never cause legacy cleanup to remove the bundle.
-    if list
-        .iter()
-        .any(|conn| conn.id == keychain_bundle_account() || conn.id == PENDING)
-    {
-        return Err(Error::Other("Invalid connection identifier.".into()));
+    let list: Vec<StoredConnection> = serde_json::from_str(&content)?;
+    // Every profile must identify exactly one secret. Ambiguous IDs would
+    // let editing one row change a different profile's credentials.
+    let mut ids = HashSet::new();
+    for row in &list {
+        let id = row.connection.id.as_str();
+        if id.trim().is_empty()
+            || id == keychain_bundle_account()
+            || id == PENDING
+            || !ids.insert(id)
+        {
+            return Err(Error::Other(
+                "Invalid or duplicate connection identifier.".into(),
+            ));
+        }
     }
     Ok(list)
 }
@@ -137,32 +151,38 @@ pub struct ConnectionStore<K = SystemKeychain> {
 }
 
 impl ConnectionStore {
-    pub fn open() -> Self {
-        Self {
-            path: metadata_path(),
+    pub fn open() -> Result<Self> {
+        let store = Self {
+            path: metadata_path()?,
             keychain: SystemKeychain,
-        }
+        };
+        std::fs::create_dir_all(store.directory()?)?;
+        Ok(store)
     }
 }
 
 impl<K: Keychain> ConnectionStore<K> {
+    fn directory(&self) -> Result<&Path> {
+        self.path
+            .parent()
+            .ok_or_else(|| Error::Other("Invalid connection settings path.".into()))
+    }
+
     // Both the app and development builds use this directory. Lock a stable
     // inode so a second instance cannot recover an in-progress transaction
     // while the first instance atomically replaces connections.json.
     fn lock_directory(&self) -> Result<std::fs::File> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| Error::Other("Invalid connection settings path.".into()))?;
-        let dir = std::fs::File::open(parent)?;
+        let dir = std::fs::File::open(self.directory()?)?;
         dir.lock()?;
         Ok(dir)
     }
 
     pub fn load(&mut self) -> Result<(Vec<Connection>, Option<&'static str>)> {
         let _lock = self.lock_directory()?;
-        let mut list = load_metadata_from(&self.path)?;
-        let Ok((previous, mut warning)) = self.recover(&list) else {
+        let rows = load_metadata_from(&self.path)?;
+        let recovered = self.recover(&rows);
+        let mut list: Vec<Connection> = rows.into_iter().map(|row| row.connection).collect();
+        let Ok((previous, mut warning)) = recovered else {
             return Ok((list, Some(
                 "BucketDock could not read saved secrets. Check Keychain access and reopen the app.",
             )));
@@ -191,7 +211,7 @@ impl<K: Keychain> ConnectionStore<K> {
 
         // Migration is optional at startup. Keep using the loaded values and
         // retry next launch if the bundle cannot be written.
-        if !migrated.is_empty() {
+        if warning.is_none() && !migrated.is_empty() {
             if self.replace_bundle(&previous, &bundle).is_ok() {
                 for id in migrated {
                     if self.keychain.delete_legacy(&id).is_err() {
@@ -213,25 +233,17 @@ impl<K: Keychain> ConnectionStore<K> {
     // A crash or failed rollback may leave a transition in Keychain. The
     // atomic rename of connections.json decides which value belongs to the
     // visible profile, even for an edit that changed only its secret.
-    fn recover(&mut self, list: &[Connection]) -> Result<(Secrets, Option<&'static str>)> {
+    fn recover(&mut self, list: &[StoredConnection]) -> Result<(Secrets, Option<&'static str>)> {
         let mut secrets = self.keychain.read_bundle()?;
         let Some(value) = secrets.remove(PENDING) else {
             return Ok((secrets, None));
         };
         let change: PendingChange = serde_json::from_str(&value)
             .map_err(|_| Error::Keyring("Invalid credential recovery record.".into()))?;
-        let position = list.iter().position(|conn| conn.id == change.id);
-        let committed = match (change.revision, position) {
-            (Some(revision), Some(index)) => {
-                let rows: Vec<serde_json::Value> =
-                    serde_json::from_slice(&std::fs::read(&self.path)?)?;
-                rows.get(index)
-                    .and_then(|row| row["credential_revision"].as_str())
-                    == Some(revision.as_str())
-            }
-            // Deletion is published when the profile disappears.
-            (None, None) => true,
-            _ => false,
+        let row = list.iter().find(|row| row.connection.id == change.id);
+        let committed = match change.revision {
+            Some(revision) => row.and_then(|r| r.credential_revision.as_ref()) == Some(&revision),
+            None => row.is_none(), // Deletion is published when the profile disappears.
         };
         if !committed {
             match change.previous_secret {
@@ -250,7 +262,7 @@ impl<K: Keychain> ConnectionStore<K> {
         Ok((secrets, warning))
     }
 
-    fn secrets_for_edit(&mut self, list: &[Connection]) -> Result<Secrets> {
+    fn secrets_for_edit(&mut self, list: &[StoredConnection]) -> Result<Secrets> {
         let (secrets, warning) = self.recover(list)?;
         if let Some(message) = warning {
             return Err(Error::Keyring(message.into()));
@@ -317,7 +329,7 @@ impl<K: Keychain> ConnectionStore<K> {
         let position = match &id {
             Some(id) => Some(
                 list.iter()
-                    .position(|c| &c.id == id)
+                    .position(|row| &row.connection.id == id)
                     .ok_or_else(|| Error::NotFound(id.clone()))?,
             ),
             None => None,
@@ -352,9 +364,14 @@ impl<K: Keychain> ConnectionStore<K> {
             secret_access_key: input.secret_access_key,
             bucket_filter: input.bucket_filter,
         };
+        let changed = previous.get(&conn.id) != Some(&conn.secret_access_key);
+        let row = StoredConnection {
+            connection: conn.clone(),
+            credential_revision: changed.then(|| uuid::Uuid::new_v4().to_string()),
+        };
         match position {
-            Some(pos) => list[pos] = conn.clone(),
-            None => list.push(conn.clone()),
+            Some(pos) => list[pos] = row,
+            None => list.push(row),
         }
         let mut next = previous.clone();
         next.insert(conn.id.clone(), conn.secret_access_key.clone());
@@ -365,11 +382,12 @@ impl<K: Keychain> ConnectionStore<K> {
     pub fn delete(&mut self, id: &str) -> Result<()> {
         let _lock = self.lock_directory()?;
         let mut list = load_metadata_from(&self.path)?;
-        if !list.iter().any(|conn| conn.id == id) {
-            return Err(Error::NotFound(id.into()));
-        }
+        let position = list
+            .iter()
+            .position(|row| row.connection.id == id)
+            .ok_or_else(|| Error::NotFound(id.into()))?;
         let mut previous = self.secrets_for_edit(&list)?;
-        list.retain(|conn| conn.id != id);
+        list.remove(position);
         if !previous.contains_key(id) {
             if let Some(secret) = self.keychain.read_legacy(id)? {
                 self.migrate_legacy(&mut previous, id, secret)?;
@@ -383,37 +401,26 @@ impl<K: Keychain> ConnectionStore<K> {
 
     fn commit(
         &mut self,
-        list: &[Connection],
+        list: &[StoredConnection],
         id: &str,
         previous: &Secrets,
         next: &Secrets,
     ) -> Result<()> {
         // A private, same-directory file keeps the previous metadata intact
         // until publication. Connection.secret_access_key is skipped by serde.
-        let dir = self
-            .path
-            .parent()
-            .ok_or_else(|| Error::Other("Invalid connection settings path.".into()))?;
-        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        let mut staged = tempfile::NamedTempFile::new_in(self.directory()?)?;
         let changed = next != previous;
-        let mut metadata = serde_json::to_value(list)?;
-        let revision = if changed {
-            list.iter().position(|conn| conn.id == id).map(|index| {
-                let token = uuid::Uuid::new_v4().to_string();
-                metadata[index]["credential_revision"] = token.clone().into();
-                token
-            })
-        } else {
-            None
-        };
-        serde_json::to_writer_pretty(&mut staged, &metadata)?;
+        serde_json::to_writer_pretty(&mut staged, list)?;
         staged.as_file().sync_all()?;
 
         if changed {
             let change = PendingChange {
                 id: id.into(),
                 previous_secret: previous.get(id).cloned(),
-                revision,
+                revision: list
+                    .iter()
+                    .find(|row| row.connection.id == id)
+                    .and_then(|row| row.credential_revision.clone()),
             };
             let mut pending = next.clone();
             pending.insert(PENDING.into(), serde_json::to_string(&change)?);
@@ -523,7 +530,7 @@ mod tests {
 
     #[test]
     fn metadata_path_is_under_data_dir() {
-        let p = metadata_path();
+        let p = metadata_path().unwrap();
         assert!(p.ends_with("connections.json"));
         assert!(p.parent().unwrap().ends_with("BucketDock"));
     }
@@ -682,9 +689,9 @@ mod tests {
         let raw = std::fs::read_to_string(&store.path).unwrap();
         assert!(!raw.contains("must-not-be-serialized"));
         assert!(!raw.contains("secret_access_key"));
-        assert!(!serde_json::to_string(&conn)
-            .unwrap()
-            .contains("must-not-be-serialized"));
+        let ipc = serde_json::to_string(&conn).unwrap();
+        assert!(!ipc.contains("must-not-be-serialized"));
+        assert!(!ipc.contains("credential_revision"));
 
         draft.secret_access_key.clear();
         draft.name = "renamed".into();
@@ -702,6 +709,45 @@ mod tests {
         store.delete(&conn.id).unwrap();
         assert!(store.load().unwrap().0.is_empty());
         assert!(store.keychain.bundle.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_or_invalid_metadata_cannot_change_saved_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let conn = store.save(None, input("aws")).unwrap();
+        let mut duplicate = conn.clone();
+        duplicate.access_key_id = "another-account".into();
+        let original_bundle = store.keychain.bundle.clone();
+        let writes = store.keychain.writes;
+        let mut reserved = conn.clone();
+        reserved.id = keychain_bundle_account().into();
+        for invalid in [
+            serde_json::to_string(&[&conn, &duplicate]).unwrap(),
+            serde_json::to_string(&[reserved]).unwrap(),
+            "truncated".into(),
+        ] {
+            std::fs::write(&store.path, &invalid).unwrap();
+            assert!(store.load().is_err());
+            assert!(store.save(None, input("aws")).is_err());
+            assert!(store.save(Some(conn.id.clone()), input("custom")).is_err());
+            assert!(store.delete(&conn.id).is_err());
+            assert_eq!(std::fs::read_to_string(&store.path).unwrap(), invalid);
+            assert_eq!(store.keychain.bundle, original_bundle);
+            assert_eq!(store.keychain.writes, writes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_link_target_is_preserved_when_adding_a_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        std::os::unix::fs::symlink(dir.path().join("unavailable"), &store.path).unwrap();
+        assert!(store.load().is_err());
+        assert!(store.save(None, input("aws")).is_err());
+        assert!(store.path.is_symlink());
+        assert_eq!(store.keychain.writes, 0);
     }
 
     #[test]
@@ -850,7 +896,7 @@ mod tests {
         store.keychain.lost_write = Some(store.keychain.writes + 2);
         let err = store.delete(&conn.id).unwrap_err();
         assert!(err.to_string().contains("restore the previous Keychain"));
-        assert_eq!(load_metadata_from(&store.path).unwrap()[0].id, conn.id);
+        assert_eq!(load_metadata_from(&store.path).unwrap()[0].connection.id, conn.id);
         assert_eq!(store.load().unwrap().0[0].secret_access_key, "secret");
         assert!(!store.keychain.bundle.contains_key(PENDING));
     }
@@ -898,9 +944,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = store(&dir);
         store.path = dir.path().join("missing").join("connections.json");
-        assert!(store.save(None, input("aws")).is_err());
+        let before = Secrets::from([("id".into(), "secret".into())]);
+        store.keychain.bundle = before.clone();
+        assert!(store.commit(&[], "id", &before, &Secrets::new()).is_err());
         assert_eq!(store.keychain.writes, 0);
-        assert!(store.keychain.bundle.is_empty());
+        assert_eq!(store.keychain.bundle, before);
     }
 
     #[test]
@@ -910,7 +958,7 @@ mod tests {
         // A directory at the destination allows staging, but prevents rename.
         std::fs::create_dir(&store.path).unwrap();
         let before = Secrets::from([("id".into(), "original".into())]);
-        let after = Secrets::from([("id".into(), "new".into())]);
+        let after = Secrets::new();
         store.keychain.bundle = before.clone();
         let err = store.commit(&[], "id", &before, &after).unwrap_err();
         assert!(matches!(err, Error::Io(_)));
