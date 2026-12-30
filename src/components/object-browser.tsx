@@ -216,9 +216,7 @@ function TruncatedName({ children }: { children: string }) {
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-interface ListingState {
-  folders: string[];
-  files: ObjectInfo[];
+interface ListingState extends ListPage {
   loading: boolean;
   error: string | null;
 }
@@ -437,13 +435,7 @@ export default function ObjectBrowser() {
   // folder's contents inline, indented under the row, without navigating.
   // Cleared whenever the bucket / prefix changes so we never display stale
   // children for a folder that no longer exists in the current view.
-  type ChildListing = {
-    folders: string[];
-    files: ObjectInfo[];
-    loading: boolean;
-    error: string | null;
-  };
-  const [expanded, setExpanded] = React.useState<Record<string, ChildListing>>(
+  const [expanded, setExpanded] = React.useState<Record<string, ListingState>>(
     {},
   );
   const listingContext = JSON.stringify([connId, bucket, prefix]);
@@ -483,7 +475,7 @@ export default function ObjectBrowser() {
         });
         return;
       }
-      const request: ChildListing = { folders: [], files: [], loading: true, error: null };
+      const request: ListingState = { folders: [], files: [], loading: true, error: null };
       setExpanded((prev) => ({ ...prev, [folderKey]: request }));
       try {
         const page = await listObjects(connId, bucket, folderKey);
@@ -521,20 +513,6 @@ export default function ObjectBrowser() {
   );
 
   const containerRef = React.useRef<HTMLDivElement>(null);
-
-  // Stable refs so async callbacks always see current values
-  const connIdRef = React.useRef(connId);
-  const bucketRef = React.useRef(bucket);
-  const prefixRef = React.useRef(prefix);
-  React.useEffect(() => {
-    connIdRef.current = connId;
-  }, [connId]);
-  React.useEffect(() => {
-    bucketRef.current = bucket;
-  }, [bucket]);
-  React.useEffect(() => {
-    prefixRef.current = prefix;
-  }, [prefix]);
 
   // ── Listing ────────────────────────────────────────────────────────────────
 
@@ -629,10 +607,7 @@ export default function ObjectBrowser() {
     return () => { fetchTokenRef.current = null; };
   }, [loadListing]);
 
-  // Auto-refresh the listing whenever an upload or copy that lands inside
-  // the currently-open bucket+prefix finishes. Without this, dropping a file
-  // or queueing a copy in this folder would leave the table stale until the
-  // user manually clicked refresh.
+  // Refresh only the visible branches changed by a completed transfer.
   React.useEffect(() => {
     if (!connId || !bucket) return;
     let lastSeenDone = new Set(
@@ -642,10 +617,6 @@ export default function ObjectBrowser() {
         .map((t) => t.id),
     );
     const unsub = useTransfersStore.subscribe((state) => {
-      const c = connIdRef.current;
-      const b = bucketRef.current;
-      const p = prefixRef.current;
-      if (!c || !b) return;
       const changedKeys: string[] = [];
       const nextSeen = new Set<string>();
       for (const t of state.items) {
@@ -654,24 +625,24 @@ export default function ObjectBrowser() {
         if (lastSeenDone.has(t.id)) continue;
         const params = t.params;
         if (t.kind === "move") {
-          const source = params.srcConnectionId === c && params.srcBucket === b;
-          const destination = params.dstConnectionId === c && params.dstBucket === b;
+          const source = params.srcConnectionId === connId && params.srcBucket === bucket;
+          const destination = params.dstConnectionId === connId && params.dstBucket === bucket;
           for (const item of params.moveObjects ?? []) {
-            if (source && item.srcKey.startsWith(p)) changedKeys.push(item.srcKey);
-            if (destination && item.dstKey.startsWith(p)) changedKeys.push(item.dstKey);
+            if (source && item.srcKey.startsWith(prefix)) changedKeys.push(item.srcKey);
+            if (destination && item.dstKey.startsWith(prefix)) changedKeys.push(item.dstKey);
           }
-        } else if (t.kind === "delete" && params.connectionId === c && params.bucket === b) {
+        } else if (t.kind === "delete" && params.connectionId === connId && params.bucket === bucket) {
           // A cancelled or failed batch can still have deleted earlier keys.
           for (const { key } of params.deleteObjects ?? []) {
-            if (key.startsWith(p)) changedKeys.push(key);
+            if (key.startsWith(prefix)) changedKeys.push(key);
           }
         } else if (t.status === "done") {
-          if (t.kind === "upload" && params.connectionId === c &&
-              params.bucket === b && params.key?.startsWith(p)) {
+          if (t.kind === "upload" && params.connectionId === connId &&
+              params.bucket === bucket && params.key?.startsWith(prefix)) {
             changedKeys.push(params.key);
           }
-          if (t.kind === "copy" && params.dstConnectionId === c &&
-              params.dstBucket === b && params.dstKey?.startsWith(p)) {
+          if (t.kind === "copy" && params.dstConnectionId === connId &&
+              params.dstBucket === bucket && params.dstKey?.startsWith(prefix)) {
             changedKeys.push(params.dstKey);
           }
         }
@@ -680,7 +651,7 @@ export default function ObjectBrowser() {
       if (changedKeys.length) softRefresh(changedKeys);
     });
     return unsub;
-  }, [connId, bucket, softRefresh]);
+  }, [connId, bucket, prefix, softRefresh]);
 
   // ── Derived ────────────────────────────────────────────────────────────────
 
@@ -689,7 +660,7 @@ export default function ObjectBrowser() {
     const q = search.trim().toLowerCase();
     const matches = (key: string) => key.slice(prefix.length).toLowerCase().includes(q);
     const visibleChildren = new Map<string, ListPage>();
-    function filterRows(page: ChildListing): ListPage {
+    function filterRows(page: ListPage): ListPage {
       const folders = page.folders.filter((folder) => {
         const child = expanded[folder];
         if (!child) return matches(folder);
@@ -816,25 +787,20 @@ export default function ObjectBrowser() {
       }>("tauri://drag-drop", async (event) => {
         setIsDragOver(false);
         if (!mounted || !isCurrentLocation() || document.querySelector('[role="dialog"]')) return;
-        const cid = connIdRef.current;
-        const bkt = bucketRef.current;
-        const pfx = prefixRef.current;
-        if (!cid || !bkt) return;
+        if (!connId || !bucket) return;
 
         const enqueueUpload = useTransfersStore.getState().enqueueUpload;
         for (const filePath of event.payload.paths) {
           const name = fileBasename(filePath);
           enqueueUpload({
-            connectionId: cid,
-            bucket: bkt,
-            key: pfx + name,
+            connectionId: connId,
+            bucket,
+            key: prefix + name,
             localPath: filePath,
             name,
-            subtitle: `${bkt}/${pfx}${name}`,
+            subtitle: `${bucket}/${prefix}${name}`,
           });
         }
-        // Listing reflects new uploads on next refresh; user can refresh manually.
-        softRefresh();
       });
       if (!mounted) unlistenDrop();
     })();
@@ -845,7 +811,7 @@ export default function ObjectBrowser() {
       unlistenLeave?.();
       unlistenDrop?.();
     };
-  }, [isCurrentLocation, softRefresh]);
+  }, [connId, bucket, prefix, isCurrentLocation]);
 
   // ── Selection helpers ──────────────────────────────────────────────────────
   //
@@ -976,7 +942,6 @@ export default function ObjectBrowser() {
         subtitle: `${bucket}/${prefix}${name}`,
       });
     }
-    softRefresh();
   };
 
   const handleUploadFolder = async () => {
@@ -1022,7 +987,6 @@ export default function ObjectBrowser() {
     toast.success(
       `Queued ${entries.length} file${entries.length === 1 ? "" : "s"} from "${folderName}"`,
     );
-    softRefresh();
   };
 
   // ── Native menu actions ────────────────────────────────────────────────────
@@ -1696,7 +1660,7 @@ export default function ObjectBrowser() {
    */
   const renderChildren = (
     parentFolder: string,
-    listing: ChildListing,
+    listing: ListingState,
     depth: number,
   ): React.ReactNode => {
     if (listing.loading) {
