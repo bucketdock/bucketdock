@@ -45,7 +45,18 @@ impl HttpConnector for Script {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| panic!("Unexpected request {route}"));
-        assert_eq!(route, next.route);
+        // A multipart abort and an object deletion share the same path.
+        // The upload ID is what makes the former safe.
+        if let Some((path, query)) = next.route.split_once('?') {
+            assert_eq!(route, path);
+            assert!(url
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .any(|q| q == query));
+        } else {
+            assert_eq!(route, next.route);
+        }
         for (name, expected) in next.headers {
             assert_eq!(
                 request.headers().get(name),
@@ -542,6 +553,65 @@ async fn implicit_folder_rename_pins_missing_listing_etags_before_preflight() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("Source changed"));
+}
+
+async fn upload(steps: Vec<Step>, size: u64) -> crate::error::Result<(u64, Option<String>)> {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(size).unwrap();
+    let mock = script(steps);
+    let result = mock
+        .client()
+        .upload_file_with_progress(
+            "dest",
+            "report",
+            file.path().to_str().unwrap(),
+            None,
+            |_| {},
+        )
+        .await;
+    mock.assert_finished();
+    result
+}
+
+#[tokio::test]
+async fn upload_writes_only_if_the_key_is_still_available() {
+    for status in [200, 412] {
+        let mut put = step("PUT /dest/report", status, "");
+        put.headers.push(("if-none-match", "*"));
+        let result = upload(vec![step("HEAD /dest/report", 404, ""), put], 4).await;
+        assert_eq!(result.is_ok(), status == 200);
+    }
+}
+
+#[tokio::test]
+async fn multipart_upload_aborts_on_collision_at_completion() {
+    let mut part = step("PUT /dest/report", 200, "");
+    part.response.headers_mut().insert("etag", "\"part-1\"");
+    let mut last = step("PUT /dest/report", 200, "");
+    last.response.headers_mut().insert("etag", "\"part-2\"");
+    let mut complete = step("POST /dest/report", 412, "");
+    complete.headers.push(("if-none-match", "*"));
+    let steps = vec![
+        step("HEAD /dest/report", 404, ""),
+        step("POST /dest/report", 200, "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>"),
+        part,
+        last,
+        complete,
+        step("DELETE /dest/report?uploadId=id", 204, ""),
+    ];
+    assert!(upload(steps, 8 * 1024 * 1024 + 1).await.is_err());
+}
+
+#[tokio::test]
+async fn upload_rejects_an_existing_key_before_sending_bytes() {
+    let result = upload(vec![head("HEAD /dest/report", "\"original\"")], 4).await;
+    assert!(result.unwrap_err().to_string().contains("already exists"));
+}
+
+#[tokio::test]
+async fn upload_does_not_treat_access_denied_as_a_free_key() {
+    let result = upload(vec![step("HEAD /dest/report", 403, "")], 4).await;
+    assert!(result.is_err());
 }
 
 #[tokio::test]

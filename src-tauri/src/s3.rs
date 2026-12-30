@@ -556,8 +556,8 @@ impl S3Client {
     // Streaming upload with progress (multipart for large files)
     // -----------------------------------------------------------------------
 
-    /// Return the provider's ETag as well as the byte count. Relocations must
-    /// be create-only and preserve the source headers on both upload paths.
+    /// Uploads and relocations only create new objects. Return the write
+    /// receipt so a move can verify the destination before removing its source.
     pub async fn upload_file_with_progress<F>(
         &self,
         bucket: &str,
@@ -575,15 +575,19 @@ impl S3Client {
         use std::path::Path;
         use tokio::io::AsyncReadExt;
 
+        // Relocations already preflight the full manifest. Check local uploads
+        // too, since some compatible providers ignore conditional writes.
+        if source.is_none() && self.object_exists(bucket, key).await? {
+            return Err(Error::Other(format!(
+                "“{key}” already exists. Rename the file before uploading."
+            )));
+        }
         let size = tokio::fs::metadata(local_path).await?.len();
         let part_size: u64 = 8 * 1024 * 1024;
-        let create_only = source.map(|_| "*".to_string());
-        let expires = source.and_then(|m| m.expires.as_deref())
-            .map(|value| aws_smithy_types::DateTime::from_str(
-                value, aws_smithy_types::date_time::Format::HttpDate,
-            ))
-            .transpose()
-            .map_err(|_| Error::S3("Cannot preserve the source Expires header".into()))?;
+        let expires = match source {
+            Some(metadata) => metadata.expires_date()?,
+            None => None,
+        };
         if size <= part_size {
             let body = ByteStream::from_path(Path::new(local_path))
                 .await
@@ -592,7 +596,7 @@ impl S3Client {
                 .put_object()
                 .bucket(bucket)
                 .key(key)
-                .set_if_none_match(create_only)
+                .if_none_match("*")
                 .set_content_type(source.and_then(|m| m.content_type.clone()))
                 .set_expires(expires)
                 .set_website_redirect_location(source.and_then(|m| m.redirect.clone()))
@@ -674,6 +678,9 @@ impl S3Client {
                     break;
                 }
             }
+            if loaded != size {
+                return Err(Error::Other("File size changed during upload.".into()));
+            }
             Ok(completed)
         }
         .await;
@@ -688,7 +695,7 @@ impl S3Client {
                     .bucket(bucket)
                     .key(key)
                     .upload_id(&upload_id)
-                    .set_if_none_match(create_only)
+                    .if_none_match("*")
                     .multipart_upload(mp)
                     .send()
                     .await

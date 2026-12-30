@@ -10,6 +10,10 @@ use crate::state::AppState;
 
 const TRANSFER_EVENT: &str = "transfer://progress";
 
+// Local uploads and cross-bucket copies both allocate multipart buffers.
+// Limit them together, even when an entire folder is queued at once.
+static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 #[derive(Clone, Serialize)]
 struct TransferProgress<'a> {
     id: &'a str,
@@ -131,6 +135,10 @@ pub async fn upload_file_tracked(
             .state::<AppState>()
             .get_connection(&connection_id)
             .await?;
+        let _slot = UPLOAD_SLOTS
+            .acquire()
+            .await
+            .expect("upload semaphore is never closed");
         let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
         let total = tokio::fs::metadata(&local_path).await?.len();
         emit(&app, &id, "running", 0, total, None);
@@ -222,13 +230,10 @@ pub async fn transfer_objects_tracked(
                 && (src_connection_id == dst_connection_id
                     || endpoint_identity(src.endpoint.as_deref())
                         == endpoint_identity(dst.endpoint.as_deref()));
-            // A folder copy may enqueue thousands of files. Bound concurrent
-            // temporary files and multipart buffers across all destinations.
-            static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-            let _slot = SLOTS
+            let _slot = UPLOAD_SLOTS
                 .acquire()
                 .await
-                .expect("transfer semaphore is never closed");
+                .expect("upload semaphore is never closed");
             let source = S3Client::from_connection(&src).await?;
             let destination = S3Client::from_connection(&dst).await?;
             let mode = if move_source {
