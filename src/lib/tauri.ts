@@ -40,6 +40,7 @@ export interface ObjectInfo {
 export interface ListPage {
   folders: string[];
   files: ObjectInfo[];
+  next_continuation_token: string | null;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────

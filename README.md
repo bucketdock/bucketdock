@@ -49,13 +49,13 @@ Choose **Replace** when prompted.
 - Bucket sidebar per connection
 - Folder-like navigation over object prefixes
 - Folder rows have a Finder-style disclosure triangle (>) that expands the folder inline and lists its children indented under the parent — without navigating into the folder
-- Multi-select in the current listing
+- Use **Load more** in the browser, expanded folders and destination picker. Filtering, sorting and Select All cover loaded rows. A selected folder includes its entire subtree for recursive actions.
 - Context menus for common actions
 - Empty states and loading skeletons
 - Inline filter box in the toolbar (case-insensitive substring match)
 - Sortable columns: Name, Type, Storage Class, Size, Modified
 - The Name column is resizable so long filenames and folder names do not force the table wider than needed
-- Type column shows the real `Content-Type` returned by the server (fetched via batched HEAD requests after the listing loads); it falls back to the default S3 type (`application/octet-stream` for files, `—` for folders) until the HEAD response arrives
+- The Type column fetches `Content-Type` for visible files in batches. The file extension or `—` appears while the type is unknown.
 - Per-row actions menu (…) for keyboard- and mouse-friendly access
 - Modified column shows a short relative time with a full timestamp on hover
 - Right-pane Finder-style bucket grid when a connection is selected without a bucket

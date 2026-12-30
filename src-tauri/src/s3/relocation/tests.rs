@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 mod multipart;
+mod pagination;
 
 #[derive(Debug)]
 struct Step {

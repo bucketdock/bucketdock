@@ -205,6 +205,7 @@ describe("CopyToModal Create Folder", () => {
     const user = userEvent.setup();
     renderModal();
     await user.click(await screen.findByTestId("copy-tree-row-photos/"));
+    await user.click(screen.getByTestId("copy-tree-disclosure-__root__"));
     await user.click(screen.getByTestId("copy-create-folder-button"));
     await user.type(screen.getByTestId("copy-new-folder-input"), "new/album");
     listObjectsMock
@@ -618,4 +619,70 @@ it("stops the entire batch if two source listings map to the same output", async
   await user.click(screen.getByTestId("copy-confirm-button"));
   expect(enqueueMoveMock).not.toHaveBeenCalled();
   expect(existingObjectsMock).not.toHaveBeenCalled();
+});
+
+describe("CopyToModal pagination", () => {
+  it("finds destinations after a page containing only files, including inside a filtered folder", async () => {
+    const user = userEvent.setup();
+    listObjectsMock
+      .mockResolvedValueOnce({ folders: [], files: [{ key: "a" }], next_continuation_token: "root" })
+      .mockResolvedValueOnce({ folders: ["photos/"], files: [] })
+      .mockResolvedValueOnce({ folders: ["photos/old/"], files: [], next_continuation_token: "nested" })
+      .mockResolvedValueOnce({ folders: ["photos/old/", "photos/new/"], files: [] });
+    renderModal();
+    await user.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(listObjectsMock).toHaveBeenLastCalledWith("c1", "src-bucket", "", "root");
+    await user.click(screen.getByTestId("copy-tree-disclosure-photos/"));
+    await user.type(screen.getByTestId("copy-tree-filter"), "new");
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    expect(listObjectsMock).toHaveBeenLastCalledWith("c1", "src-bucket", "photos/", "nested");
+    await user.click(screen.getByTestId("copy-tree-row-photos/new/"));
+    expect(screen.getByTestId("copy-destination")).toHaveTextContent("src-bucket/photos/new/");
+    await user.clear(screen.getByTestId("copy-tree-filter"));
+    expect(screen.getAllByTestId("copy-tree-row-photos/old/")).toHaveLength(1);
+  });
+
+  it("reveals Retry when selecting a collapsed destination whose contents cannot be listed", async () => {
+    const user = userEvent.setup();
+    renderModal();
+    const photos = await screen.findByTestId("copy-tree-row-photos/");
+    listObjectsMock.mockRejectedValueOnce(new Error("Access denied"));
+    await user.click(photos);
+    expect(screen.getByTestId("copy-confirm-button")).toBeDisabled();
+    await user.type(screen.getByTestId("copy-tree-filter"), "unrelated");
+    expect(screen.getByText("Access denied")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.getByTestId("copy-confirm-button")).toBeEnabled();
+  });
+
+  it("keeps earlier folders on a page failure and retries only on request", async () => {
+    const user = userEvent.setup();
+    listObjectsMock
+      .mockResolvedValueOnce({ folders: ["old/"], files: [], next_continuation_token: "root" })
+      .mockRejectedValueOnce(new Error("Network error"))
+      .mockResolvedValueOnce({ folders: ["new/"], files: [] });
+    renderModal();
+    await user.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Network error");
+    expect(listObjectsMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("copy-tree-row-old/")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(listObjectsMock).toHaveBeenLastCalledWith("c1", "src-bucket", "", "root");
+    expect(screen.getByTestId("copy-tree-row-new/")).toBeVisible();
+    expect(screen.getByTestId("copy-tree-row-old/")).toBeVisible();
+  });
+
+  it("ignores an older destination's late next page", async () => {
+    const user = userEvent.setup();
+    let finish!: (page: unknown) => void;
+    listObjectsMock
+      .mockResolvedValueOnce({ folders: ["old/"], files: [], next_continuation_token: "root" })
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    renderModal();
+    await user.click(await screen.findByRole("button", { name: "Load more" }));
+    await user.selectOptions(screen.getAllByRole("combobox")[1], "dst-bucket");
+    await act(async () => { finish({ folders: ["stale/"], files: [] }); });
+    expect(screen.queryByTestId("copy-tree-row-stale/")).not.toBeInTheDocument();
+    expect(screen.getByTestId("copy-tree-row-photos/")).toBeVisible();
+  });
 });

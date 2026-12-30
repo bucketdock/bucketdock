@@ -51,6 +51,7 @@ export interface CopyToModalProps {
 
 interface TreeNode {
   children: string[] | null;
+  nextToken?: string | null;
   loading: boolean;
   error: string | null;
   expanded: boolean;
@@ -100,8 +101,8 @@ function CopySession({
   const profilesCurrent = profiles === connections;
   const locationCurrent = useAppStore((s) => s.prefix === srcPrefix &&
     s.selectedConnectionId === srcConnectionId && s.selectedBucket === srcBucket);
-  const sourceCurrent = locationCurrent && keys.every((key) =>
-    key.endsWith("/") || sourceEtags?.get(key) === snapshot.get(key));
+  const sourceCurrent = locationCurrent && (!sourceEtags || keys.every((key) =>
+    sourceEtags.has(key) && sourceEtags.get(key) === snapshot.get(key)));
   // Returning to a previous location or ETag must not reactivate an old plan.
   const [revoked, setRevoked] = React.useState(false);
   if (!revoked && (!profilesCurrent || !sourceCurrent)) setRevoked(true);
@@ -121,10 +122,10 @@ function CopySession({
   const [treeFilter, setTreeFilter] = React.useState("");
 
   const busy = expanding || creatingFolder;
-  const node = tree[selectedPrefix];
+  const selectedNode = tree[selectedPrefix];
   const ready = current && !!dstBucket &&
     !!dstBuckets?.some((b) => b.name === dstBucket) &&
-    !!node && node.children !== null && !node.loading && !node.error;
+    !!selectedNode && selectedNode.children !== null && !selectedNode.loading && !selectedNode.error;
   const canSubmit = ready && !busy && !showNewFolderInput && keys.length > 0;
 
   function close() {
@@ -170,7 +171,8 @@ function CopySession({
   }, [dstConnId, srcBucket, attempt, current]);
 
   const loadChildren = React.useCallback(
-    async (prefix: string, expand = false) => {
+    async (prefix: string, options: { expand?: boolean; token?: string; created?: string } = {}) => {
+      const { expand, token, created } = options;
       const session = generation.current;
       const request = Symbol();
       requests.current.set(prefix, request);
@@ -180,18 +182,30 @@ function CopySession({
         ...t,
         [prefix]: {
           children: t[prefix]?.children ?? null,
+          nextToken: token,
           loading: true,
           error: null,
           expanded: expand || !!t[prefix]?.expanded,
         },
       }));
       try {
-        const page = await listObjects(dstConnId, dstBucket, prefix);
+        const page = token
+          ? await listObjects(dstConnId, dstBucket, prefix, token)
+          : await listObjects(dstConnId, dstBucket, prefix);
         if (!active()) return false;
-        setTree((t) => ({
-          ...t,
-          [prefix]: { ...t[prefix], children: page.folders, loading: false, error: null },
-        }));
+        setTree((t) => {
+          const children = new Set(token ? t[prefix].children : []);
+          for (const folder of page.folders) children.add(folder);
+          // A newly created path may sort beyond page one.
+          if (created) children.add(created);
+          return {
+            ...t,
+            [prefix]: {
+              ...t[prefix], children: [...children], nextToken: page.next_continuation_token,
+              loading: false, error: null,
+            },
+          };
+        });
         return true;
       } catch (err) {
         if (!active()) return false;
@@ -224,7 +238,7 @@ function CopySession({
     if (busy) return;
     const node = tree[prefix];
     const isExpanded = node?.expanded ?? false;
-    if (!isExpanded && (node?.children == null || node?.error)) {
+    if (!isExpanded && node?.children == null && !node?.loading) {
       void loadChildren(prefix);
     }
     setTree((t) => {
@@ -258,14 +272,18 @@ function CopySession({
       setSelectedPrefix(fullPrefix);
       setConflicts(null);
       setTreeFilter("");
+      setTree((tree) => Object.fromEntries(Object.entries(tree).map(([path, node]) =>
+        [path, selectedPrefix.startsWith(path) ? { ...node, expanded: true } : node],
+      )));
       // Creating "new/album" writes one marker. Load each parent so the
       // selected row and its inline folder editor are both reachable.
       let path = selectedPrefix;
       for (const segment of name.split("/")) {
-        if (!(await loadChildren(path, true)) || session !== generation.current) return;
-        path += segment + "/";
+        const created = path + segment + "/";
+        if (!(await loadChildren(path, { expand: true, created })) || session !== generation.current) return;
+        path = created;
       }
-      await loadChildren(fullPrefix, true);
+      await loadChildren(fullPrefix, { expand: true });
     } catch (err) {
       if (session === generation.current) {
         toast.error(`Failed to create folder: ${err instanceof Error ? err.message : String(err)}`);
@@ -364,13 +382,14 @@ function CopySession({
     ? targetKey(target, keys[0])
     : null;
 
-  // Keep the inline form reachable even if its parent was filtered or collapsed.
-  const containsEditor = (prefix: string) => showNewFolderInput && selectedPrefix.startsWith(prefix);
+  // Keep the inline editor and Retry reachable even if their parent is filtered or collapsed.
+  const revealSelection = (prefix: string) =>
+    (showNewFolderInput || !!selectedNode?.error) && selectedPrefix.startsWith(prefix);
 
   function renderNode(prefix: string, depth: number): React.ReactNode {
     const node = tree[prefix];
     const isSelected = selectedPrefix === prefix;
-    const isExpanded = containsEditor(prefix) || !!node?.expanded;
+    const isExpanded = revealSelection(prefix) || !!node?.expanded;
     const isRoot = prefix === "";
     const label = isRoot
       ? dstBucket || "bucket"
@@ -406,7 +425,7 @@ function CopySession({
             )}
             aria-label={isExpanded ? `Collapse ${label}` : `Expand ${label}`}
             aria-expanded={isExpanded}
-            disabled={containsEditor(prefix)}
+            disabled={revealSelection(prefix)}
             data-testid={`copy-tree-disclosure-${prefix || "__root__"}`}
           >
             <ChevronRight className="w-3.5 h-3.5" />
@@ -426,8 +445,7 @@ function CopySession({
 
     if (isExpanded && node) {
       if (
-        node.loading &&
-        (node.children == null || node.children.length === 0)
+        node.loading && !node.nextToken && node.children == null
       ) {
         rows.push(
           <li key={`load-${prefix}`}>
@@ -439,7 +457,7 @@ function CopySession({
             </div>
           </li>,
         );
-      } else if (node.error) {
+      } else if (node.error && !node.nextToken) {
         rows.push(
           <li key={`err-${prefix}`}>
             <div
@@ -450,7 +468,7 @@ function CopySession({
             </div>
           </li>,
         );
-      } else if (node.children && node.children.length === 0) {
+      } else if (node.children?.length === 0 && !node.nextToken) {
         rows.push(
           <li key={`empty-${prefix}`}>
             <div
@@ -470,8 +488,9 @@ function CopySession({
           const name =
             folderPrefix.replace(/\/$/, "").split("/").pop()?.toLowerCase() ??
             "";
-          if (containsEditor(folderPrefix) || name.includes(q)) return true;
+          if (revealSelection(folderPrefix) || name.includes(q)) return true;
           const n = tree[folderPrefix];
+          if (n?.expanded && (n.nextToken || n.error)) return true;
           if (!n || n.loading || n.error || !n.children) return false;
           return n.children.some((childPrefix) => nodeHasMatch(childPrefix));
         };
@@ -491,6 +510,24 @@ function CopySession({
         for (const child of matchedChildren) {
           rows.push(renderNode(child, depth + 1));
         }
+      }
+
+      // ListObjectsV2 counts files towards the page limit even though this
+      // picker only displays folders. A page with zero folders may have more.
+      const token = node.nextToken;
+      if (token) {
+        rows.push(
+          <li key={`more-${prefix}`} className="flex items-center gap-2 text-xs py-1"
+            style={{ paddingLeft: `${(depth + 1) * 16 + 6}px` }}>
+            <span>{node.children?.length ?? 0} folders loaded</span>
+            {node.error && <span role="alert" className="text-red-500 break-all">{node.error}</span>}
+            <Button type="button" size="sm" variant="secondary"
+              onClick={() => void loadChildren(prefix, { token })}
+              disabled={busy || node.loading}>
+              {node.loading ? "Loading…" : node.error ? "Retry" : "Load more"}
+            </Button>
+          </li>,
+        );
       }
 
       // Inline "New folder" input under the selected destination row.

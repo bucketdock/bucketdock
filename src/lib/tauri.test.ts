@@ -147,6 +147,15 @@ describe("delete / mutate commands target the correct backend", () => {
     });
   });
 
+  it("round trips opaque listing tokens without interpreting them as paths", async () => {
+    const page = { folders: ["p/dir/"], files: [], next_continuation_token: "next+token==" };
+    invokeMock.mockResolvedValueOnce(page);
+    await expect(tauri.listObjects("c", "b", "p/", "abc/xyz+=")).resolves.toEqual(page);
+    expect(invokeMock).toHaveBeenLastCalledWith("list_objects", {
+      connectionId: "c", bucket: "b", prefix: "p/", continuationToken: "abc/xyz+=",
+    });
+  });
+
   it("getPresignedUrl defaults expiresInSecs to 3600", async () => {
     await tauri.getPresignedUrl("c", "b", "k");
     expect(invokeMock).toHaveBeenLastCalledWith("get_presigned_url", {

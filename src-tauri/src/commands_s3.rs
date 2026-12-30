@@ -45,11 +45,14 @@ pub async fn list_objects(
     connection_id: String,
     bucket: String,
     prefix: String,
+    continuation_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ListPage> {
     let conn = state.get_connection(&connection_id).await?;
     let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.list_objects(&bucket, &prefix).await
+    client
+        .list_objects(&bucket, &prefix, continuation_token)
+        .await
 }
 
 #[tauri::command]

@@ -56,7 +56,7 @@ pub async fn test_connection(
         if !names.is_empty() {
             let mut last_err: Option<Error> = None;
             for name in &names {
-                match client.list_objects(name, "").await {
+                match client.list_objects(name, "", None).await {
                     Ok(_) => return Ok(names.len() as u32),
                     Err(e) => last_err = Some(humanize_s3_error(e, Some(name))),
                 }

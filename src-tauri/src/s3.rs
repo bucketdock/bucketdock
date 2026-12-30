@@ -138,14 +138,47 @@ pub struct ObjectPreview {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListPage {
-    /// Relative folder names (prefix stripped).
+    /// Full folder prefixes, including the requested parent.
     pub folders: Vec<String>,
     pub files: Vec<ObjectInfo>,
+    pub next_continuation_token: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn next_listing_token(
+    page: &aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
+    previous: Option<&str>,
+) -> Result<Option<String>> {
+    if !page.is_truncated().unwrap_or(false) {
+        return Ok(None);
+    }
+    let next = page
+        .next_continuation_token()
+        .filter(|t| !t.is_empty() && Some(*t) != previous)
+        .ok_or_else(|| {
+            Error::S3("Incomplete listing, missing or repeated continuation token".into())
+        })?;
+    Ok(Some(next.to_owned()))
+}
+
+impl ObjectInfo {
+    fn from_listing(obj: &aws_sdk_s3::types::Object, prefix: &str) -> Result<Self> {
+        let key = obj
+            .key()
+            .filter(|key| !key.is_empty() && key.starts_with(prefix))
+            .ok_or_else(|| Error::S3("Unexpected object outside the requested prefix".into()))?;
+        Ok(Self {
+            key: key.to_owned(),
+            size: obj.size().unwrap_or(0),
+            last_modified: obj.last_modified().and_then(aws_timestamp),
+            etag: obj.e_tag().map(|s| s.trim_matches('"').to_owned()),
+            storage_class: obj.storage_class().map(|sc| sc.as_str().to_owned()),
+        })
+    }
+}
 
 fn etag(value: Option<&str>) -> Result<&str> {
     value
@@ -311,13 +344,19 @@ impl S3Client {
     // Object listing
     // -----------------------------------------------------------------------
 
-    pub async fn list_objects(&self, bucket: &str, prefix: &str) -> Result<ListPage> {
+    pub async fn list_objects(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<String>,
+    ) -> Result<ListPage> {
         let resp = self
             .client
             .list_objects_v2()
             .bucket(bucket)
             .prefix(prefix)
             .delimiter("/")
+            .set_continuation_token(continuation_token.clone())
             .send()
             .await
             .map_err(fmt_sdk_err)?;
@@ -331,8 +370,17 @@ impl S3Client {
             .common_prefixes()
             .iter()
             .filter_map(|cp| cp.prefix())
+            .filter(|folder| *folder != prefix)
             .map(|s| s.to_string())
             .collect();
+        if folders
+            .iter()
+            .any(|key| !key.starts_with(prefix) || !key.ends_with('/'))
+        {
+            return Err(Error::S3(
+                "Unexpected folder outside the requested prefix".into(),
+            ));
+        }
 
         // Files — keep full key; filter out the listing prefix placeholder.
         // Some S3 implementations (notably Cloudflare R2) return explicit
@@ -346,22 +394,22 @@ impl S3Client {
             if skip {
                 continue;
             }
+            let item = ObjectInfo::from_listing(obj, prefix)?;
             if is_folder {
-                if !folders.iter().any(|f| f == key) {
-                    folders.push(key.to_string());
+                if !folders.contains(&item.key) {
+                    folders.push(item.key);
                 }
-                continue;
+            } else {
+                files.push(item);
             }
-            files.push(ObjectInfo {
-                key: key.to_string(),
-                size: obj.size().unwrap_or(0),
-                last_modified: obj.last_modified().and_then(aws_timestamp),
-                etag: obj.e_tag().map(|s| s.trim_matches('"').to_string()),
-                storage_class: obj.storage_class().map(|sc| sc.as_str().to_string()),
-            });
         }
 
-        Ok(ListPage { folders, files })
+        let next_continuation_token = next_listing_token(&resp, continuation_token.as_deref())?;
+        Ok(ListPage {
+            folders,
+            files,
+            next_continuation_token,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -435,41 +483,35 @@ impl S3Client {
 
     pub async fn list_all_keys(&self, bucket: &str, prefix: &str) -> Result<Vec<ObjectInfo>> {
         let mut all = Vec::new();
-        let mut continuation_token: Option<String> = None;
-
+        let mut continuation_token = None;
+        let mut seen = std::collections::HashSet::new();
         loop {
-            let mut req = self
+            let resp = self
                 .client
                 .list_objects_v2()
                 .bucket(bucket)
-                .prefix(prefix);
-
-            if let Some(token) = &continuation_token {
-                req = req.continuation_token(token);
-            }
-
-            let resp = req.send().await.map_err(fmt_sdk_err)?;
+                .prefix(prefix)
+                .set_continuation_token(continuation_token)
+                .send()
+                .await
+                .map_err(fmt_sdk_err)?;
 
             for obj in resp.contents() {
-                all.push(ObjectInfo {
-                    key: obj.key().unwrap_or("").to_string(),
-                    size: obj.size().unwrap_or(0),
-                    last_modified: obj.last_modified().and_then(aws_timestamp),
-                    etag: obj.e_tag().map(|s| s.trim_matches('"').to_string()),
-                    storage_class: obj.storage_class().map(|sc| sc.as_str().to_string()),
-                });
+                all.push(ObjectInfo::from_listing(obj, prefix)?);
             }
 
-            if resp.is_truncated().unwrap_or(false) {
-                let next = resp.next_continuation_token()
-                    .filter(|t| !t.is_empty() && Some(*t) != continuation_token.as_deref())
-                    .ok_or_else(|| Error::S3("Incomplete listing, missing continuation token".into()))?;
-                continuation_token = Some(next.to_owned());
-            } else {
+            // Recursive operations run unattended, so stop even for a cycle
+            // of multiple distinct cursors. Never return a partial manifest.
+            let Some(next) = next_listing_token(&resp, resp.continuation_token())? else {
                 break;
+            };
+            if !seen.insert(next.clone()) {
+                return Err(Error::S3(
+                    "Repeated continuation token in folder listing".into(),
+                ));
             }
+            continuation_token = Some(next);
         }
-
         Ok(all)
     }
 
@@ -960,15 +1002,15 @@ mod tests {
             classify_listing_entry("photos/newfolder/", "photos/"),
             (true, false),
         );
-        assert_eq!(
-            classify_listing_entry("newfolder/", ""),
-            (true, false),
-        );
+        assert_eq!(classify_listing_entry("newfolder/", ""), (true, false),);
     }
 
     #[test]
     fn classify_listing_entry_keeps_regular_files() {
-        assert_eq!(classify_listing_entry("photos/a.jpg", "photos/"), (false, false));
+        assert_eq!(
+            classify_listing_entry("photos/a.jpg", "photos/"),
+            (false, false)
+        );
         assert_eq!(classify_listing_entry("readme.md", ""), (false, false));
     }
 

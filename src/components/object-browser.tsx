@@ -27,13 +27,11 @@ import { toast } from "sonner";
 import { format, formatDistanceToNow, isThisYear } from "date-fns";
 
 import {
-  listObjects,
   getObjectMetadata,
   createFolder,
   renameObject,
   renamePrefix,
   isTauri,
-  headObjectContentTypes,
   listKeysUnder,
   walkLocalFiles,
   type ObjectInfo,
@@ -43,8 +41,8 @@ import {
 import { useAppStore } from "@/store/app-store";
 import { useTransfersStore } from "@/store/transfers-store";
 import { newBatchId, usableEtag } from "@/lib/transfer-plan";
-import { useTransferRefresh } from "./use-object-listings";
-import { fileExtension, s3DefaultContentType } from "@/lib/mime";
+import { useObjectListings, useTransferRefresh, type ListingState } from "./use-object-listings";
+import { useVisibleTypes } from "./use-visible-types";
 import CopyToModal from "@/components/copy-to-modal";
 import { DeleteObjectsDialog } from "@/components/delete-objects-dialog";
 import BucketsPane from "@/components/buckets-pane";
@@ -218,11 +216,6 @@ function TruncatedName({ children }: { children: string }) {
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-interface ListingState extends ListPage {
-  loading: boolean;
-  error: string | null;
-}
-
 type ModalState =
   | { type: "delete"; selected: Pick<ObjectInfo, "key" | "size" | "etag">[] }
   | { type: "rename"; key: string; isFolder: boolean; etag: string | null }
@@ -237,6 +230,7 @@ interface ContextMenuInfo {
   position: { x: number; y: number };
   key: string;
   isFolder: boolean;
+  etag: string | null;
 }
 
 // ── SortableHeader ────────────────────────────────────────────────────────────
@@ -333,12 +327,9 @@ export default function ObjectBrowser() {
       current.selectedBucket === bucket && current.prefix === prefix;
   }, [connection, connId, bucket, prefix]);
 
-  const [listing, setListing] = React.useState<ListingState>({
-    folders: [],
-    files: [],
-    loading: false,
-    error: null,
-  });
+  const containerRef = React.useRef<HTMLDivElement>(null);
+  const { listing, expanded, toggleExpand, load, refresh } =
+    useObjectListings(connId, bucket, prefix, isCurrentLocation);
   // A file checked before a background refresh must not select its replacement.
   const [selection, setSelection] = React.useState<Map<string, string | null>>(new Map());
   const selectedKeys = [...selection.keys()];
@@ -358,13 +349,9 @@ export default function ObjectBrowser() {
   const [search, setSearch] = React.useState("");
   const [sortKey, setSortKey] = React.useState<SortKey>("name");
   const [sortDir, setSortDir] = React.useState<SortDir>("asc");
-  // key -> Content-Type returned by HEAD. `null` means we asked but the
-  // object had no stored type. `undefined` (absent) means we haven't asked
-  // yet, so the table can show the S3 default placeholder until the value
-  // lands. This map is reset on every fresh listing.
-  const [contentTypes, setContentTypes] = React.useState<
-    Record<string, string | null>
-  >({});
+  const { typeLabel, invalidate: invalidateTypes } = useVisibleTypes(
+    containerRef, connId, bucket, expanded, search, isCurrentLocation,
+  );
 
   // ── Folder size state ─────────────────────────────────────────────────────
   // Computed on demand from the context menu. `loading` keeps the spinner /
@@ -431,15 +418,6 @@ export default function ObjectBrowser() {
     [columnWidths],
   );
 
-  // ── Disclosure-triangle state ──────────────────────────────────────────────
-  // Folder key (with trailing slash) -> child listing. Mirrors the Finder
-  // list-view behaviour where clicking the disclosure triangle reveals the
-  // folder's contents inline, indented under the row, without navigating.
-  // Cleared whenever the bucket / prefix changes so we never display stale
-  // children for a folder that no longer exists in the current view.
-  const [expanded, setExpanded] = React.useState<Record<string, ListingState>>(
-    {},
-  );
   const listingContext = JSON.stringify([connId, bucket, prefix]);
   const [previousContext, setPreviousContext] = React.useState<string | null>(null);
   const [previousConnection, setPreviousConnection] = React.useState(connection);
@@ -456,159 +434,29 @@ export default function ObjectBrowser() {
     setEditHeadersKey(null);
     setPreviewKey(null);
     setSearch("");
-    setExpanded({});
     setFolderSizes({});
-    setListing({ folders: [], files: [], loading: !!connId && !!bucket, error: null });
     setSelection(new Map());
-    setContentTypes({});
   }
 
-  const toggleExpand = React.useCallback(
-    async (folderKey: string) => {
-      if (!connId || !bucket) return;
-      // Collapse if already open.
-      if (expanded[folderKey]) {
-        setExpanded((prev) => {
-          const next = { ...prev };
-          for (const key of Object.keys(next)) {
-            if (key.startsWith(folderKey)) delete next[key];
-          }
-          return next;
-        });
-        return;
-      }
-      const request: ListingState = { folders: [], files: [], loading: true, error: null };
-      setExpanded((prev) => ({ ...prev, [folderKey]: request }));
-      try {
-        const page = await listObjects(connId, bucket, folderKey);
-        setExpanded((prev) => {
-          // A new bucket or a re-opened row may have the same key.
-          // Only the exact request that owns this slot can populate it.
-          if (prev[folderKey] !== request) return prev;
-          return {
-            ...prev,
-            [folderKey]: {
-              folders: page.folders,
-              files: page.files,
-              loading: false,
-              error: null,
-            },
-          };
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setExpanded((prev) => {
-          if (prev[folderKey] !== request) return prev;
-          return {
-            ...prev,
-            [folderKey]: {
-              folders: [],
-              files: [],
-              loading: false,
-              error: msg,
-            },
-          };
-        });
-      }
-    },
-    [connId, bucket, expanded],
-  );
-
-  const containerRef = React.useRef<HTMLDivElement>(null);
-
-  // ── Listing ────────────────────────────────────────────────────────────────
-
-  // Unique request token used to discard out-of-date listing
-  // responses. When the user switches connection / bucket / prefix or hits
-  // refresh, we replace this; any in-flight `listObjects` whose response lands
-  // *after* a newer fetch has started is ignored. Without this guard a slow
-  // failed listing for connection A can clobber a successful listing for
-  // connection B that the user just switched to — which manifested as the
-  // browser appearing to "remember" the broken connection until you clicked
-  // away and back.
-  const fetchTokenRef = React.useRef<symbol | null>(null);
-
-  const loadListing = React.useCallback(
-    () => {
-      if (!connId || !bucket || !isCurrentLocation()) return;
-      const token = Symbol();
-      fetchTokenRef.current = token;
-      return listObjects(connId, bucket, prefix).then((page) => {
-        if (token !== fetchTokenRef.current || !isCurrentLocation()) return;
-        setListing({
-          folders: page.folders,
-          files: page.files,
-          loading: false,
-          error: null,
-        });
-        // Fan out HEAD requests in the background so the Type column can show
-        // real Content-Type values instead of the S3 default placeholder.
-        // Errors are swallowed: the column gracefully falls back to the
-        // placeholder when a value never arrives.
-        const fileKeys = page.files.map((f) => f.key);
-        if (fileKeys.length > 0 && isTauri()) {
-          headObjectContentTypes(connId, bucket, fileKeys)
-            .then((map) => {
-              if (token !== fetchTokenRef.current || !isCurrentLocation()) return;
-              // Merge so values for keys that are still present survive a
-              // background refresh, instead of flashing the placeholder.
-              setContentTypes((prev) => ({ ...prev, ...map }));
-            })
-            .catch(() => {
-              /* leave placeholder */
-            });
-        }
-      }).catch((err) => {
-        if (token !== fetchTokenRef.current || !isCurrentLocation()) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setListing({ folders: [], files: [], loading: false, error: msg });
-        setExpanded({});
-        setFolderSizes({});
-        setContentTypes({});
-        setContextMenu(null);
-        setLastSelected(null);
-      });
-    },
-    [connId, bucket, prefix, isCurrentLocation],
-  );
-
-  // User-triggered reloads clear selection; transfer updates keep it intact.
   const hardRefresh = React.useCallback(() => {
     if (!isCurrentLocation()) return;
-    setListing((s) => ({ ...s, loading: true, error: null }));
     setSelection(new Map());
     setLastSelected(null);
     setContextMenu(null);
-    setContentTypes({});
-    setExpanded({});
     setFolderSizes({});
-    return loadListing();
-  }, [isCurrentLocation, loadListing]);
-  const softRefresh = React.useCallback((changedKeys: string[] = []) => {
+    invalidateTypes();
+    for (const path of new Set([prefix, ...Object.keys(expanded)])) void load(path);
+  }, [expanded, invalidateTypes, isCurrentLocation, load, prefix]);
+
+  const softRefresh = React.useCallback((keys: string[]) => {
     if (!isCurrentLocation()) return;
-    // A changed descendant invalidates its cached branch, including nested
-    // expansions and outstanding size requests. Keep unrelated branches.
-    if (changedKeys.length) {
-      const branch = (key: string) => {
-        const slash = key.indexOf("/", prefix.length);
-        return slash === -1 ? key : key.slice(0, slash + 1);
-      };
-      const branches = new Set(changedKeys.map(branch));
-      const keep = ([key]: [string, unknown]) => !branches.has(branch(key));
-      setSelection((prev) => new Map([...prev].filter(keep)));
-      setExpanded((prev) => Object.fromEntries(Object.entries(prev).filter(keep)));
-      setFolderSizes((prev) => Object.fromEntries(Object.entries(prev).filter(keep)));
-      setContextMenu(null);
-    }
-    setListing((s) => ({ ...s, loading: true, error: null }));
-    return loadListing();
-  }, [isCurrentLocation, loadListing, prefix]);
-
-  React.useEffect(() => {
-    void loadListing();
-    return () => { fetchTokenRef.current = null; };
-  }, [loadListing]);
-
+    setContextMenu(null);
+    invalidateTypes(keys);
+    setFolderSizes((sizes) => Object.fromEntries(
+      Object.entries(sizes).filter(([folder]) => !keys.some((key) => key.startsWith(folder))),
+    ));
+    refresh(keys);
+  }, [invalidateTypes, isCurrentLocation, refresh]);
   useTransferRefresh(connId, bucket, prefix, softRefresh);
 
   // ── Derived ────────────────────────────────────────────────────────────────
@@ -618,26 +466,10 @@ export default function ObjectBrowser() {
     const q = search.trim().toLowerCase();
     const matches = (key: string) => key.slice(prefix.length).toLowerCase().includes(q);
     const visibleChildren = new Map<string, ListPage>();
-    function filterRows(page: ListPage): ListPage {
-      const folders = page.folders.filter((folder) => {
-        const child = expanded[folder];
-        if (!child) return matches(folder);
-        const rows = filterRows(child);
-        visibleChildren.set(folder, rows);
-        return matches(folder) || rows.folders.length > 0 || rows.files.length > 0;
-      });
-      return { folders, files: page.files.filter((file) => matches(file.key)) };
-    }
-    const { folders, files } = filterRows(listing);
-
     const dir = sortDir === "asc" ? 1 : -1;
     const cmpName = (a: string, b: string) => a.localeCompare(b) * dir;
 
-    folders.sort((a, b) =>
-      cmpName(a.slice(prefix.length), b.slice(prefix.length)),
-    );
-
-    files.sort((a, b) => {
+    function compareFiles(a: ObjectInfo, b: ObjectInfo) {
       switch (sortKey) {
         case "size":
           return (a.size - b.size) * dir;
@@ -647,7 +479,7 @@ export default function ObjectBrowser() {
           return (at - bt) * dir;
         }
         case "type":
-          return fileExtension(a.key).localeCompare(fileExtension(b.key)) * dir;
+          return typeLabel(a).localeCompare(typeLabel(b)) * dir;
         case "storage":
           return (
             (a.storage_class ?? "").localeCompare(b.storage_class ?? "") * dir
@@ -659,7 +491,22 @@ export default function ObjectBrowser() {
             b.key.slice(prefix.length),
           );
       }
-    });
+    }
+
+    function filterRows(page: ListPage): ListPage {
+      const folders = page.folders.filter((folder) => {
+        const child = expanded[folder];
+        if (!child) return matches(folder);
+        const rows = filterRows(child);
+        visibleChildren.set(folder, rows);
+        // Keep Load more reachable even when every loaded child is filtered out.
+        return matches(folder) || child.next_continuation_token || child.error ||
+          rows.folders.length > 0 || rows.files.length > 0;
+      }).sort(cmpName);
+      const files = page.files.filter((file) => matches(file.key)).sort(compareFiles);
+      return { folders, files, next_continuation_token: page.next_continuation_token };
+    }
+    const { folders, files } = filterRows(listing);
 
     // A folder shown for context may contain thousands of non-matches.
     // Filtered bulk actions can select loaded matching files, never a prefix.
@@ -670,16 +517,18 @@ export default function ObjectBrowser() {
       for (const folder of rows.folders) {
         if (!q) rangeKeys.push(folder);
         visibleSizes.set(folder, 0);
+        // null means a visible row without a tag. Missing means the row left the listing.
+        visibleEtags.set(folder, null);
         const child = visibleChildren.get(folder);
         if (child) collectRows(child);
       }
       for (const file of rows.files) {
         rangeKeys.push(file.key);
         visibleSizes.set(file.key, file.size);
-        visibleEtags.set(file.key, file.etag);
+        visibleEtags.set(file.key, file.etag ?? null);
       }
     }
-    collectRows({ folders, files });
+    collectRows({ ...listing, folders, files });
     return {
       visibleFolders: folders,
       visibleFiles: files,
@@ -689,15 +538,19 @@ export default function ObjectBrowser() {
       rangeKeys,
       allKeys: q ? rangeKeys : [...folders, ...files.map((f) => f.key)],
     };
-  }, [expanded, listing, prefix, search, sortKey, sortDir]);
+  }, [expanded, listing, prefix, search, sortKey, sortDir, typeLabel]);
 
   // Drop hidden and replaced rows permanently, even if they later reappear.
-  const retained = [...selection].filter(([key, etag]) =>
-    visibleSizes.has(key) && etag === (visibleEtags.get(key) ?? null),
-  );
+  const retained = [...selection].filter(([key, etag]) => visibleEtags.get(key) === etag);
   if (!locationChanged && retained.length !== selection.size) {
     setSelection(new Map(retained));
     setLastSelected(null);
+  }
+  if (contextMenu && visibleEtags.get(contextMenu.key) !== contextMenu.etag) {
+    setContextMenu(null);
+  }
+  if (modal?.type === "rename" && !visibleEtags.has(modal.key)) {
+    setModal(null);
   }
 
   function selectAll(checked: boolean) {
@@ -846,10 +699,10 @@ export default function ObjectBrowser() {
         ) {
           return null;
         }
-        return { position, key, isFolder };
+        return { position, key, isFolder, etag: visibleEtags.get(key) ?? null };
       });
     },
-    [],
+    [visibleEtags],
   );
 
   // ── Keyboard shortcuts ─────────────────────────────────────────────────────
@@ -1511,14 +1364,10 @@ export default function ObjectBrowser() {
     const displayName = file.key.slice(parentPrefix.length);
     const isSelected = selection.has(file.key);
     const modDate = file.last_modified ? new Date(file.last_modified) : null;
-    const ctEntry = contentTypes[file.key];
-    const typeLabel =
-      ctEntry === undefined
-        ? s3DefaultContentType(file.key)
-        : (ctEntry ?? s3DefaultContentType(file.key));
     return (
       <tr
         key={file.key}
+        data-file-key={file.key}
         onDoubleClick={() => setPreviewKey(file.key)}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -1559,7 +1408,7 @@ export default function ObjectBrowser() {
           </div>
         </td>
         <td className="px-3 py-1 text-neutral-400 dark:text-neutral-500 truncate whitespace-nowrap">
-          {typeLabel}
+          {typeLabel(file)}
         </td>
         <td className="px-3 py-1 text-neutral-400 dark:text-neutral-500 truncate whitespace-nowrap">
           {file.storage_class ?? <span className="text-neutral-400">—</span>}
@@ -1605,63 +1454,52 @@ export default function ObjectBrowser() {
     );
   };
 
-  /**
-   * Renders the rows for a folder's expanded children. Mirrors the parent
-   * layout (folders first, then files) and propagates the depth so deeper
-   * nesting compounds the indentation. Errors and loading states each get
-   * a single placeholder row that occupies the table width.
-   */
-  const renderChildren = (
-    parentFolder: string,
-    listing: ListingState,
-    depth: number,
-  ): React.ReactNode => {
-    if (listing.loading) {
-      return null;
-    }
-    if (listing.error) {
-      return (
-        <tr key={`${parentFolder}-error`}>
-          <td className="px-3 py-1" />
-          <td className="px-3 py-1 text-xs text-red-500" colSpan={6}>
-            <div style={indentPx(depth)}>{listing.error}</div>
-          </td>
-        </tr>
-      );
-    }
-    if (listing.folders.length === 0 && listing.files.length === 0) {
-      return (
-        <tr key={`${parentFolder}-empty`}>
-          <td className="px-3 py-1" />
-          <td className="px-3 py-1 text-xs text-neutral-400 italic" colSpan={6}>
-            <div style={indentPx(depth)}>Empty</div>
-          </td>
-        </tr>
-      );
-    }
+  function paging(path: string, page: ListingState) {
+    const more = !!page.next_continuation_token;
+    if (!more && !page.error && page.pages <= 1) return null;
+    const count = page.files.length + page.folders.length;
+    return (
+      <div className="flex items-center flex-wrap gap-x-3 gap-y-1 text-xs text-neutral-500">
+        {page.pages > 0 && <span>{count.toLocaleString()} loaded</span>}
+        {page.error && <span role="alert" className="break-all text-red-500">{page.error}</span>}
+        {(more || page.error) && (
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={page.loading}
+            onClick={() => void load(path, more ? "more" : "refresh")}
+          >
+            {page.loading ? "Loading…" : page.error ? "Retry" : "Load more"}
+          </Button>
+        )}
+        {more && <span>Sort, filter and Select all use loaded rows.</span>}
+      </div>
+    );
+  }
 
-    const rows = visibleChildren.get(parentFolder);
-    if (!rows) return null;
-    const { folders: filteredFolders, files: filteredFiles } = rows;
-
-    if (filteredFolders.length === 0 && filteredFiles.length === 0 && filtering) {
-      return (
-        <tr key={`${parentFolder}-nomatch`}>
-          <td className="px-3 py-1" />
-          <td className="px-3 py-1 text-xs text-neutral-400 italic" colSpan={6}>
-            <div style={indentPx(depth)}>No matches</div>
-          </td>
-        </tr>
-      );
-    }
-
+  function renderChildren(parent: string, page: ListingState, depth: number): React.ReactNode {
+    const rows = visibleChildren.get(parent);
+    if (!rows || (page.loading && !page.pages)) return null;
+    const controls = paging(parent, page);
+    const empty = !rows.folders.length && !rows.files.length && !page.error;
     return (
       <>
-        {filteredFolders.map((f) => renderFolderRow(f, parentFolder, depth))}
-        {filteredFiles.map((f) => renderFileRow(f, parentFolder, depth))}
+        {rows.folders.map((folder) => renderFolderRow(folder, parent, depth))}
+        {rows.files.map((file) => renderFileRow(file, parent, depth))}
+        {(controls || empty) && (
+          <tr>
+            <td />
+            <td colSpan={6} className="px-3 py-1 text-xs text-neutral-500">
+              <div style={indentPx(depth)}>
+                {empty && (filtering || page.next_continuation_token ? "No matches" : "Empty")}
+                {controls}
+              </div>
+            </td>
+          </tr>
+        )}
       </>
     );
-  };
+  }
 
   // ── Toolbar items ──────────────────────────────────────────────────────────
   // Defined declaratively so the OverflowToolbar can promote any of them
@@ -2070,7 +1908,7 @@ export default function ObjectBrowser() {
               ))}
             </tbody>
           </table>
-        ) : listing.error !== null ? (
+        ) : listing.error !== null && !listing.pages ? (
           <div className="flex h-full items-center justify-center">
             <EmptyState
               title="Couldn’t load objects"
@@ -2082,14 +1920,14 @@ export default function ObjectBrowser() {
           <div className="flex h-full items-center justify-center">
             <EmptyState
               title={
-                listing.folders.length + listing.files.length === 0
+                !listing.next_continuation_token && listing.folders.length + listing.files.length === 0
                   ? "This folder is empty"
                   : "No matches"
               }
               description={
-                listing.folders.length + listing.files.length === 0
+                !listing.next_continuation_token && listing.folders.length + listing.files.length === 0
                   ? "Upload files or create a folder to get started."
-                  : "Try a different filter."
+                  : listing.next_continuation_token ? "Load more rows or change the filter." : "Try a different filter."
               }
             />
           </div>
@@ -2111,7 +1949,7 @@ export default function ObjectBrowser() {
                     onChange={(e) => selectAll(e.target.checked)}
                     disabled={allKeys.length === 0}
                     aria-label={filtering ? "Select matching files" : "Select all"}
-                    title={filtering ? "Select matching files in loaded rows" : "Select all"}
+                    title={filtering ? "Select matching files in loaded rows" : "Select loaded items in this folder"}
                   />
                 </th>
                 <SortableHeader
@@ -2211,6 +2049,12 @@ export default function ObjectBrowser() {
           </table>
         )}
       </div>
+
+      {(listing.next_continuation_token || listing.pages > 1) && (
+        <div className="shrink-0 max-h-24 overflow-auto border-t border-black/8 dark:border-white/8 px-4 py-2">
+          {paging(prefix, listing)}
+        </div>
+      )}
 
       {/* ── Path bar (Finder-style) ── */}
       {/*

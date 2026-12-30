@@ -15,6 +15,8 @@ import userEvent from "@testing-library/user-event";
 // inline disclosure-triangle expansion. Other Tauri commands are stubbed so
 // the component can mount in jsdom without touching the desktop shell.
 
+const isTauriMock = vi.fn(() => false);
+vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 const listObjectsMock = vi.fn();
 const getObjectMetadataMock = vi.fn();
 const renameObjectMock = vi.fn();
@@ -29,6 +31,7 @@ vi.mock("@/lib/tauri", async () => {
   return {
     ...actual,
     listObjects: (...args: unknown[]) => listObjectsMock(...args),
+    listBuckets: async () => [{ name: "my-bucket", creation_date: null }],
     getObjectMetadata: (...args: unknown[]) => getObjectMetadataMock(...args),
     renameObject: (...args: unknown[]) => renameObjectMock(...args),
     renamePrefix: (...args: unknown[]) => renamePrefixMock(...args),
@@ -36,7 +39,7 @@ vi.mock("@/lib/tauri", async () => {
       headObjectContentTypesMock(...args),
     listKeysUnder: (...args: unknown[]) => listKeysUnderMock(...args),
     walkLocalFiles: (...args: unknown[]) => walkLocalFilesMock(...args),
-    isTauri: () => false,
+    isTauri: () => isTauriMock(),
   };
 });
 
@@ -115,6 +118,7 @@ function seedStore(prefix = "") {
 }
 
 beforeEach(() => {
+  isTauriMock.mockReturnValue(false);
   pendingItems = [];
   listObjectsMock.mockReset();
   getObjectMetadataMock.mockReset();
@@ -441,7 +445,8 @@ describe("ObjectBrowser folder disclosure triangle", () => {
     } else {
       expect(command).toHaveBeenCalledWith("c1", "my-bucket", from, to);
     }
-    expect(screen.getByTestId("disclosure-photos/")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("disclosure-photos/")).toHaveAttribute("aria-expanded", "true");
+    expect(listObjectsMock).toHaveBeenLastCalledWith("c1", "my-bucket", "photos/");
   });
 
   it("expanding a folder fetches and renders its children indented", async () => {
@@ -1599,6 +1604,158 @@ describe("ObjectBrowser row layout", () => {
   });
 });
 
+describe("ObjectBrowser paged listings", () => {
+  const file = (key: string, size = 1) => ({ key, etag: "v1", size });
+  const more = () => screen.getByRole("button", { name: "Load more" });
+
+  it("reaches the 1,001st entry and keeps Load more when the filter finds nothing", async () => {
+    listObjectsMock
+      .mockResolvedValueOnce({
+        files: Array.from({ length: 999 }, (_, i) => file(`item-${i}`)),
+        folders: ["photos/"], next_continuation_token: "opaque/+==",
+      })
+      .mockResolvedValueOnce({
+        files: [file("z-last.txt")], folders: ["photos/"], next_continuation_token: null,
+      });
+    render(<ObjectBrowser />);
+    fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "z-last" } });
+    expect(await screen.findByText("1,000 loaded")).toBeVisible();
+    expect(screen.getByText("No matches")).toBeVisible();
+    fireEvent.click(more());
+    expect(await screen.findByText("z-last.txt")).toBeVisible();
+    expect(listObjectsMock).toHaveBeenLastCalledWith("c1", "my-bucket", "", "opaque/+==");
+    expect(screen.getByText("1,001 loaded")).toBeVisible();
+    fireEvent.click(screen.getByLabelText("Select matching files"));
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("1 selected");
+    expect(screen.queryByText("Load more")).not.toBeInTheDocument();
+  });
+
+  it("sorts newly loaded entries without extending an old Select all", async () => {
+    listObjectsMock
+      .mockResolvedValueOnce({ files: [file("a", 1)], folders: [], next_continuation_token: "more" })
+      .mockResolvedValueOnce({ files: [file("a", 1), file("b", 9)], folders: ["photos/"] });
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByLabelText("Select all"));
+    fireEvent.click(screen.getByText("Size"));
+    fireEvent.click(more());
+    await screen.findByText("b");
+    expect(screen.getByLabelText("Select a")).toBeChecked();
+    expect(screen.getByLabelText("Select b")).not.toBeChecked();
+    expect(screen.getByLabelText("Select all")).toBePartiallyChecked();
+    expect(Array.from(document.querySelectorAll("tbody [data-file-key]"), (el) =>
+      el.getAttribute("data-file-key"))).toEqual(["b", "a"]);
+  });
+
+  it("keeps loaded inline matches and retries the failed page with its own cursor", async () => {
+    render(<ObjectBrowser />);
+    const photos = await screen.findByTestId("disclosure-photos/");
+    listObjectsMock
+      .mockResolvedValueOnce({ folders: [], files: [file("photos/a.jpg")], next_continuation_token: "child" })
+      .mockRejectedValueOnce(new Error("Page failed"))
+      .mockResolvedValueOnce({ folders: ["photos/2024/"], files: [file("photos/b.pdf")] });
+    fireEvent.click(photos);
+    await screen.findByText("a.jpg");
+    fireEvent.click(more());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Page failed");
+    expect(screen.getByText("a.jpg")).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "b.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("b.pdf")).toBeVisible();
+    expect(listObjectsMock.mock.calls.slice(-2)).toEqual([
+      ["c1", "my-bucket", "photos/", "child"], ["c1", "my-bucket", "photos/", "child"],
+    ]);
+  });
+
+  it("closes a row menu if an overlapping page replaces the underlying file", async () => {
+    let finish!: (page: unknown) => void;
+    listObjectsMock
+      .mockResolvedValueOnce({ files: [file("report.pdf")], folders: [], next_continuation_token: "more" })
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    fireEvent.contextMenu(screen.getByText("report.pdf"));
+    expect(screen.getByText("Rename")).toBeVisible();
+    await act(async () => { finish({ files: [{ ...file("report.pdf"), etag: "replacement" }], folders: [] }); });
+    expect(screen.queryByText("Rename")).not.toBeInTheDocument();
+    expect(screen.getByText("report.pdf")).toBeVisible();
+  });
+
+  it("revokes a folder move when its source disappears from the refreshed listing", async () => {
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("photos"));
+    fireEvent.click(screen.getByText("Move to…"));
+    await screen.findByTestId("copy-tree-row-photos/");
+    expect(screen.getByTestId("copy-confirm-button")).toBeEnabled();
+    listObjectsMock.mockResolvedValueOnce({ folders: [], files: [file("remaining.pdf")] });
+    await refreshInBackground();
+    expect(screen.getByTestId("copy-confirm-button")).toBeDisabled();
+    expect(screen.getByText(/Source changed/)).toBeVisible();
+  });
+
+  it("dismisses a folder rename if the source disappears before confirmation", async () => {
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("photos"));
+    fireEvent.click(screen.getByText("Rename"));
+    expect(screen.getByDisplayValue("photos")).toBeVisible();
+    listObjectsMock.mockResolvedValueOnce({ folders: [], files: [file("remaining.pdf")] });
+    await refreshInBackground();
+    expect(screen.queryByDisplayValue("photos")).not.toBeInTheDocument();
+    expect(renamePrefixMock).not.toHaveBeenCalled();
+  });
+
+  it("discards an expanded folder's pending page when its parent refresh fails", async () => {
+    let finish!: (page: unknown) => void;
+    render(<ObjectBrowser />);
+    const photos = await screen.findByTestId("disclosure-photos/");
+    listObjectsMock
+      .mockResolvedValueOnce({ files: [file("photos/selected")], folders: [], next_continuation_token: "child" })
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockRejectedValueOnce(new Error("Access denied"));
+    fireEvent.click(photos);
+    fireEvent.click(await screen.findByLabelText("Select selected"));
+    fireEvent.click(more());
+    await refreshInBackground();
+    await act(async () => { finish({ folders: [], files: [file("photos/stale")] }); });
+    expect(screen.queryByTestId("selection-count")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByTestId("disclosure-photos/")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("stale")).not.toBeInTheDocument();
+  });
+
+  it("discards a late next page after a bucket switch", async () => {
+    let finish!: (page: unknown) => void;
+    listObjectsMock
+      .mockResolvedValueOnce({ files: [file("a")], folders: [], next_continuation_token: "old" })
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await act(async () => { useAppStore.getState().selectBucket("another"); });
+    await act(async () => { finish({ files: [file("wrong")], folders: [] }); });
+    expect(screen.queryByText("wrong")).not.toBeInTheDocument();
+    expect(screen.getByText("report.pdf")).toBeVisible();
+  });
+
+  it("coalesces 100 uploads and refreshes the changed expanded folder once, keeping unaffected checks", async () => {
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByTestId("disclosure-photos/"));
+    fireEvent.click(await screen.findByLabelText("Select cover.jpg"));
+    fireEvent.click(screen.getByTestId("disclosure-photos/2024/"));
+    await screen.findByText("Empty");
+    listObjectsMock.mockClear();
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        for (let i = 0; i < 100; i++) finishUpload(`photos/file-${i}`, "folder");
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(listObjectsMock.mock.calls).toEqual([
+        ["c1", "my-bucket", ""], ["c1", "my-bucket", "photos/"],
+      ]);
+      expect(screen.getByLabelText("Select cover.jpg")).toBeChecked();
+      expect(screen.getByTestId("disclosure-photos/2024/")).toHaveAttribute("aria-expanded", "true");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("refreshes once when storage may have accepted interrupted writes", async () => {
     render(<ObjectBrowser />);
     await screen.findByText("report.pdf");
@@ -1613,3 +1770,124 @@ describe("ObjectBrowser row layout", () => {
       expect(listObjectsMock.mock.calls).toEqual([["c1", "my-bucket", ""]]);
     } finally { vi.useRealTimers(); }
   });
+
+  it("refreshes both expanded sides after a partially failed move", async () => {
+    listObjectsMock.mockImplementation(async (_connection, _bucket, prefix) => ({
+      folders: prefix ? [] : ["from/", "to/", "other/"], files: [],
+    }));
+    render(<ObjectBrowser />);
+    for (const prefix of ["from/", "to/", "other/"]) {
+      fireEvent.click(await screen.findByTestId(`disclosure-${prefix}`));
+    }
+    await screen.findAllByText("Empty");
+    listObjectsMock.mockClear();
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        subscribeMock.mock.lastCall![0]({
+          lastFinished: {
+            kind: "move", status: "failed",
+            params: {
+              srcConnectionId: "c1", srcBucket: "my-bucket", dstConnectionId: "c1", dstBucket: "my-bucket",
+              moveObjects: [{ srcKey: "from/file", dstKey: "to/file" }],
+            },
+          },
+        }, { lastFinished: null });
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(listObjectsMock.mock.calls.map((call) => call[2])).toEqual(["", "from/", "to/"]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("retries the fresh cursor after a refresh fails midway through the loaded pages", async () => {
+    listObjectsMock
+      .mockResolvedValueOnce({ files: [file("first")], folders: [], next_continuation_token: "old" })
+      .mockResolvedValueOnce({ files: [file("stale")], folders: [] })
+      .mockResolvedValueOnce({ files: [file("first")], folders: [], next_continuation_token: "new" })
+      .mockRejectedValueOnce(new Error("Page unavailable"))
+      .mockResolvedValueOnce({ files: [file("current")], folders: [] });
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await screen.findByText("stale");
+    await refreshInBackground();
+    expect(screen.queryByText("stale")).not.toBeInTheDocument();
+    expect(screen.getByText("first")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("current")).toBeVisible();
+    expect(listObjectsMock.mock.calls.slice(-2)).toEqual([
+      ["c1", "my-bucket", "", "new"], ["c1", "my-bucket", "", "new"],
+    ]);
+  });
+
+  it("waits for a slow batch, including a final queued cancellation, then reloads the full window", async () => {
+    listObjectsMock
+      .mockResolvedValueOnce({ files: [file("a")], folders: [], next_continuation_token: "old" })
+      .mockResolvedValueOnce({ files: [file("b")], folders: [] })
+      .mockResolvedValueOnce({ files: [file("a"), file("added")], folders: [], next_continuation_token: "fresh" })
+      .mockResolvedValueOnce({ files: [file("b")], folders: [] });
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    fireEvent.click(await screen.findByLabelText("Select b"));
+    listObjectsMock.mockClear();
+    vi.useFakeTimers();
+    try {
+      pendingItems = [{ batchId: "batch", status: "queued" }];
+      await act(async () => {
+        finishUpload("added", "batch");
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(listObjectsMock).not.toHaveBeenCalled();
+      pendingItems = [];
+      await act(async () => {
+        subscribeMock.mock.lastCall![0]({ lastFinished: null }, { lastFinished: null });
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(listObjectsMock.mock.calls).toEqual([
+        ["c1", "my-bucket", ""], ["c1", "my-bucket", "", "fresh"],
+      ]);
+      expect(screen.getByText("added")).toBeVisible();
+      expect(screen.getByLabelText("Select b")).toBeChecked();
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+it("requests visible types only, sorts nested rows by the displayed type and reuses unchanged values", async () => {
+  isTauriMock.mockReturnValue(true);
+  let onVisible!: (rows: { target: Element; isIntersecting: boolean }[]) => void;
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(callback: typeof onVisible) { onVisible = callback; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  const reveal = async () => {
+    await act(async () => {
+      onVisible(Array.from(document.querySelectorAll("[data-file-key]"), (target) => ({
+        target, isIntersecting: target.getAttribute("data-file-key") !== "report.pdf",
+      })));
+    });
+  };
+  try {
+    render(<ObjectBrowser />);
+    const photos = await screen.findByTestId("disclosure-photos/");
+    listObjectsMock.mockResolvedValueOnce({
+      folders: [], files: ["photos/first.jpg", "photos/second.png"].map((key) => ({ key, etag: "v1", size: 2 })),
+    });
+    fireEvent.click(photos);
+    await screen.findByText("first.jpg");
+    headObjectContentTypesMock.mockResolvedValueOnce({
+      "photos/first.jpg": "text/plain", "photos/second.png": "application/octet-stream",
+    });
+    await reveal();
+    expect(headObjectContentTypesMock).toHaveBeenCalledExactlyOnceWith(
+      "c1", "my-bucket", ["photos/first.jpg", "photos/second.png"],
+    );
+    expect(screen.getByText(".pdf")).toBeVisible();
+    expect(screen.getByText("application/octet-stream")).toBeVisible();
+    fireEvent.click(screen.getByText("Type"));
+    expect(document.querySelector("[data-file-key]")).toHaveAttribute("data-file-key", "photos/second.png");
+    await refreshInBackground();
+    await reveal();
+    expect(headObjectContentTypesMock).toHaveBeenCalledTimes(1);
+  } finally { vi.unstubAllGlobals(); }
+});
