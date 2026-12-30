@@ -582,3 +582,70 @@ async fn partial_response_cannot_replace_a_complete_local_file() {
     assert_eq!(std::fs::read(target).unwrap(), b"local");
     mock.assert_finished();
 }
+
+#[tokio::test]
+async fn metadata_save_rejects_another_edit_with_an_unchanged_etag() {
+    let mut latest = head("HEAD /source/report", "\"same\"");
+    latest
+        .response
+        .headers_mut()
+        .insert("x-amz-meta-owner", "another");
+    let mock = script(vec![head("HEAD /source/report", "\"same\""), latest]);
+    let client = mock.client();
+    let original = client
+        .get_object_metadata("source", "report")
+        .await
+        .unwrap();
+    let mut edited = original.clone();
+    edited.cache_control = None;
+    let err = client
+        .update_object_metadata("source", "report", &original, &edited)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("object changed"));
+    mock.assert_finished();
+}
+
+#[tokio::test]
+async fn metadata_save_preserves_unedited_headers_and_conditions_both_sides_of_copy() {
+    const EXPIRES: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+    let original_head = || {
+        let mut response = head("HEAD /source/report", "\"original\"");
+        let headers = response.response.headers_mut();
+        headers.insert("expires", EXPIRES);
+        headers.insert("x-amz-website-redirect-location", "/latest");
+        headers.insert("x-amz-version-id", "v2");
+        response
+    };
+    let mut save = step(
+        "PUT /source/report",
+        200,
+        r#"<CopyObjectResult><ETag>"next"</ETag></CopyObjectResult>"#,
+    );
+    save.headers = vec![
+        ("x-amz-copy-source", "source/report"),
+        ("x-amz-copy-source-if-match", "\"original\""),
+        ("if-match", "\"original\""),
+        ("x-amz-metadata-directive", "REPLACE"),
+        ("x-amz-website-redirect-location", "/latest"),
+        ("expires", EXPIRES),
+        ("x-amz-meta-owner", "test"),
+        ("cache-control", "no-store"),
+    ];
+    let mock = script(vec![original_head(), original_head(), save]);
+    let client = mock.client();
+    let original = client
+        .get_object_metadata("source", "report")
+        .await
+        .unwrap();
+    // The edit dialog returns the snapshot through JSON.
+    let original: crate::s3::ObjectMetadata =
+        serde_json::from_value(serde_json::to_value(original).unwrap()).unwrap();
+    let mut edited = original.clone();
+    edited.cache_control = Some("no-store".into());
+    client
+        .update_object_metadata("source", "report", &original, &edited)
+        .await
+        .unwrap();
+    mock.assert_finished();
+}

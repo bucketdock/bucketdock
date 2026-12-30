@@ -141,11 +141,13 @@ function ObjectInfo({
 
   const keyErrors = React.useMemo(() => {
     const errs: Record<number, string> = {};
+    const seen = new Set<string>();
     for (const row of metaRows) {
-      if (row.key !== "") {
-        const e = validateMetaKey(row.key);
-        if (e) errs[row.id] = e;
-      }
+      if (!row.key && !row.value) continue;
+      const error = validateMetaKey(row.key);
+      if (error) errs[row.id] = error;
+      else if (seen.has(row.key)) errs[row.id] = "Duplicate metadata key";
+      seen.add(row.key);
     }
     return errs;
   }, [metaRows]);
@@ -154,16 +156,9 @@ function ObjectInfo({
   const isSaveDisabled = loading || saving || hasKeyErrors;
 
   const handleSave = async () => {
-    if (!metadata) return;
+    if (!metadata || isSaveDisabled) return;
     setSaving(true);
     try {
-      // Dedupe: later wins
-      const userMeta: Record<string, string> = {};
-      for (const row of metaRows) {
-        const k = row.key.trim();
-        if (k) userMeta[k] = row.value.trim();
-      }
-
       const updated: ObjectMetadata = {
         ...metadata,
         content_type: contentType.trim() || null,
@@ -171,10 +166,12 @@ function ObjectInfo({
         content_disposition: contentDisposition.trim() || null,
         content_encoding: contentEncoding.trim() || null,
         content_language: contentLanguage.trim() || null,
-        metadata: userMeta,
+        metadata: Object.fromEntries(
+          metaRows.filter((row) => row.key).map(({ key, value }) => [key, value]),
+        ),
       };
 
-      await updateObjectMetadata(connectionId, bucket, objectKey, updated);
+      await updateObjectMetadata(connectionId, bucket, objectKey, metadata, updated);
       toast.success("Updated");
       onSaved?.();
       onClose();

@@ -1,19 +1,22 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { ObjectMetadata } from "@/lib/tauri";
 
-const { getMetadata, showError } = vi.hoisted(() => ({
-  getMetadata: vi.fn(), showError: vi.fn(),
+const { getMetadata, updateMetadata, showError } = vi.hoisted(() => ({
+  getMetadata: vi.fn(), updateMetadata: vi.fn(), showError: vi.fn(),
 }));
 vi.mock("@/lib/tauri", () => ({
   getObjectMetadata: getMetadata,
-  updateObjectMetadata: vi.fn(),
+  updateObjectMetadata: updateMetadata,
 }));
-vi.mock("sonner", () => ({ toast: { error: showError } }));
+vi.mock("sonner", () => ({ toast: { error: showError, success: vi.fn() } }));
 
 import { ObjectInfoModal } from "./object-info-modal";
 
 const metadata: ObjectMetadata = {
+  version_id: "v1",
+  expires: "Wed, 21 Oct 2015 07:28:00 GMT",
+  redirect: "/latest",
   size: 123,
   last_modified: null,
   etag: "new-etag",
@@ -27,7 +30,51 @@ const metadata: ObjectMetadata = {
 
 beforeEach(() => {
   getMetadata.mockReset();
+  updateMetadata.mockReset();
   showError.mockReset();
+});
+
+it("keeps the original snapshot separate and leaves a rejected edit open", async () => {
+  getMetadata.mockResolvedValueOnce(metadata);
+  updateMetadata.mockRejectedValueOnce(new Error("Object changed"));
+  const onClose = vi.fn();
+  render(
+    <ObjectInfoModal open mode="edit" onClose={onClose} connectionId="c1"
+      bucket="bucket" objectKey="notes.txt" />,
+  );
+  const input = await screen.findByDisplayValue("text/plain");
+  fireEvent.change(input, { target: { value: "text/html" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(showError).toHaveBeenCalledWith(expect.stringContaining("Object changed")));
+  expect(updateMetadata).toHaveBeenCalledWith(
+    "c1", "bucket", "notes.txt", metadata, { ...metadata, content_type: "text/html" },
+  );
+  expect(input).toHaveValue("text/html");
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+it("blocks duplicate keys and values without a key instead of discarding metadata", async () => {
+  getMetadata.mockResolvedValueOnce({ ...metadata, metadata: { owner: "first" } });
+  render(
+    <ObjectInfoModal open mode="edit" onClose={vi.fn()} connectionId="c1"
+      bucket="bucket" objectKey="notes.txt" />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "+ Add" }));
+  const save = screen.getByRole("button", { name: "Save" });
+  const key = screen.getAllByPlaceholderText("key")[1];
+  fireEvent.change(screen.getAllByPlaceholderText("value")[1], { target: { value: "second" } });
+  expect(save).toBeDisabled();
+  fireEvent.change(key, { target: { value: "owner" } });
+  expect(save).toBeDisabled();
+  expect(screen.getByText("Duplicate metadata key")).toBeInTheDocument();
+  fireEvent.change(key, { target: { value: "team" } });
+  expect(save).toBeEnabled();
+  fireEvent.click(save);
+  await waitFor(() => expect(updateMetadata).toHaveBeenCalledWith(
+    "c1", "bucket", "notes.txt",
+    expect.objectContaining({ metadata: { owner: "first" } }),
+    expect.objectContaining({ metadata: { owner: "first", team: "second" } }),
+  ));
 });
 
 it("loads metadata for the new connection and ignores a stale failure", async () => {

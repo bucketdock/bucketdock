@@ -108,12 +108,13 @@ pub async fn update_object_metadata(
     connection_id: String,
     bucket: String,
     key: String,
+    original: ObjectMetadata,
     metadata: ObjectMetadata,
     state: State<'_, AppState>,
 ) -> Result<()> {
     let conn = state.get_connection(&connection_id).await?;
     let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
-    client.update_object_metadata(&bucket, &key, &metadata).await
+    client.update_object_metadata(&bucket, &key, &original, &metadata).await
 }
 
 #[tauri::command]

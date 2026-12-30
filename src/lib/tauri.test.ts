@@ -48,6 +48,20 @@ describe("delete / mutate commands target the correct backend", () => {
     });
   });
 
+  it("sends the original metadata snapshot alongside the requested changes", async () => {
+    const original: tauri.ObjectMetadata = {
+      version_id: "v1", etag: "original", size: 12, last_modified: null,
+      expires: null, redirect: "/other", metadata: { owner: "team" },
+      content_type: "text/plain", cache_control: null, content_disposition: null,
+      content_encoding: null, content_language: null,
+    };
+    const metadata = { ...original, cache_control: "no-store" };
+    await tauri.updateObjectMetadata("c", "bucket", "notes", original, metadata);
+    expect(invokeMock).toHaveBeenCalledWith("update_object_metadata", {
+      connectionId: "c", bucket: "bucket", key: "notes", original, metadata,
+    });
+  });
+
   it("renameObject and renamePrefix don't get swapped", async () => {
     await tauri.renameObject("c", "b", "old.txt", "new.txt", "v1");
     expect(invokeMock).toHaveBeenLastCalledWith("rename_object", {

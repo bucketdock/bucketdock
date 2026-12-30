@@ -76,13 +76,9 @@ impl From<&crate::connections::Connection> for ConnectionLike {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObjectMetadata {
-    // Internal only. Include a provider version in the cleanup recheck even
-    // when an edit leaves the content ETag and timestamp unchanged.
-    #[serde(skip)]
+    // Keep the entire snapshot so header edits can detect metadata-only changes.
     pub version_id: Option<String>,
-    #[serde(skip)]
     pub expires: Option<String>,
-    #[serde(skip)]
     pub redirect: Option<String>,
     pub content_type: Option<String>,
     pub cache_control: Option<String>,
@@ -94,6 +90,17 @@ pub struct ObjectMetadata {
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_modified: Option<OffsetDateTime>,
     pub etag: Option<String>,
+}
+
+impl ObjectMetadata {
+    fn expires_date(&self) -> Result<Option<aws_smithy_types::DateTime>> {
+        use aws_smithy_types::{date_time::Format, DateTime};
+        self.expires
+            .as_deref()
+            .map(|value| DateTime::from_str(value, Format::HttpDate))
+            .transpose()
+            .map_err(|_| Error::S3("Cannot preserve the source Expires header".into()))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -507,48 +514,37 @@ impl S3Client {
         &self,
         bucket: &str,
         key: &str,
-        m: &ObjectMetadata,
+        original: &ObjectMetadata,
+        edited: &ObjectMetadata,
     ) -> Result<()> {
         use aws_sdk_s3::types::MetadataDirective;
 
-        let copy_source = format!("{}/{}", bucket, percent_encode_key(key));
+        // A metadata edit replaces all headers in a self-copy. An ETag alone
+        // does not detect another editor changing only the headers.
+        let tag = etag(original.etag.as_deref())?;
+        let current = self.get_object_metadata(bucket, key).await?;
+        if &current != original {
+            return Err(Error::Other(
+                "The object changed. Reopen the editor to review its latest headers.".into(),
+            ));
+        }
 
-        let mut builder = self
-            .client
+        self.client
             .copy_object()
             .bucket(bucket)
             .key(key)
-            .copy_source(&copy_source)
+            .copy_source(format!("{bucket}/{}", percent_encode_key(key)))
+            .copy_source_if_match(format!("\"{tag}\""))
+            .if_match(format!("\"{tag}\""))
             .metadata_directive(MetadataDirective::Replace)
-            .set_metadata(Some(m.metadata.clone()));
-
-        if let Some(v) = &m.content_type {
-            if !v.is_empty() {
-                builder = builder.content_type(v);
-            }
-        }
-        if let Some(v) = &m.cache_control {
-            if !v.is_empty() {
-                builder = builder.cache_control(v);
-            }
-        }
-        if let Some(v) = &m.content_disposition {
-            if !v.is_empty() {
-                builder = builder.content_disposition(v);
-            }
-        }
-        if let Some(v) = &m.content_encoding {
-            if !v.is_empty() {
-                builder = builder.content_encoding(v);
-            }
-        }
-        if let Some(v) = &m.content_language {
-            if !v.is_empty() {
-                builder = builder.content_language(v);
-            }
-        }
-
-        builder
+            .set_expires(current.expires_date()?)
+            .set_website_redirect_location(current.redirect)
+            .set_content_type(edited.content_type.clone())
+            .set_cache_control(edited.cache_control.clone())
+            .set_content_disposition(edited.content_disposition.clone())
+            .set_content_encoding(edited.content_encoding.clone())
+            .set_content_language(edited.content_language.clone())
+            .set_metadata(Some(edited.metadata.clone()))
             .send()
             .await
             .map_err(fmt_sdk_err)?;

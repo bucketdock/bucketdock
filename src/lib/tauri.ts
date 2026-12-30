@@ -220,6 +220,9 @@ export function headObjectContentTypes(
 }
 
 export interface ObjectMetadata {
+  version_id: string | null;
+  expires: string | null;
+  redirect: string | null;
   content_type: string | null;
   cache_control: string | null;
   content_disposition: string | null;
@@ -243,12 +246,14 @@ export function updateObjectMetadata(
   connectionId: string,
   bucket: string,
   key: string,
+  original: ObjectMetadata,
   metadata: ObjectMetadata,
 ): Promise<void> {
   return call("update_object_metadata", {
     connectionId,
     bucket,
     key,
+    original,
     metadata,
   });
 }
