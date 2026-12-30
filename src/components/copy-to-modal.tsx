@@ -52,7 +52,6 @@ export interface CopyToModalProps {
 }
 
 interface TreeNode {
-  prefix: string;
   children: string[] | null;
   loading: boolean;
   error: string | null;
@@ -61,7 +60,7 @@ interface TreeNode {
 
 function emptyTree(): Record<string, TreeNode> {
   return {
-    "": { prefix: "", children: null, loading: false, error: null, expanded: true },
+    "": { children: null, loading: false, error: null, expanded: true },
   };
 }
 
@@ -129,6 +128,7 @@ function CopySession({
   const ready = current && !!dstBucket &&
     !!dstBuckets?.some((b) => b.name === dstBucket) &&
     !!node && node.children !== null && !node.loading && !node.error;
+  const canSubmit = ready && !busy && !showNewFolderInput && keys.length > 0;
 
   function close() {
     generation.current++;
@@ -173,7 +173,7 @@ function CopySession({
   }, [dstConnId, srcBucket, attempt, current]);
 
   const loadChildren = React.useCallback(
-    async (prefix: string) => {
+    async (prefix: string, expand = false) => {
       const session = generation.current;
       const request = Symbol();
       requests.current.set(prefix, request);
@@ -182,11 +182,10 @@ function CopySession({
       setTree((t) => ({
         ...t,
         [prefix]: {
-          prefix,
           children: t[prefix]?.children ?? null,
           loading: true,
           error: null,
-          expanded: t[prefix]?.expanded ?? false,
+          expanded: expand || !!t[prefix]?.expanded,
         },
       }));
       try {
@@ -219,6 +218,7 @@ function CopySession({
     if (busy) return;
     setSelectedPrefix(prefix);
     setConflicts(null);
+    setNewFolderName("");
     setShowNewFolderInput(false);
     if (!tree[prefix]?.children && !tree[prefix]?.loading) void loadChildren(prefix);
   }
@@ -232,7 +232,6 @@ function CopySession({
     }
     setTree((t) => {
       const n = t[prefix] ?? {
-        prefix,
         children: null,
         loading: false,
         error: null,
@@ -251,8 +250,7 @@ function CopySession({
       return;
     }
     setCreatingFolder(true);
-    const parent = selectedPrefix; // create under current selection
-    const fullPrefix = parent + name + "/";
+    const fullPrefix = selectedPrefix + name + "/";
     try {
       await createFolder(dstConnId, dstBucket, fullPrefix);
       if (session !== generation.current) return;
@@ -260,14 +258,17 @@ function CopySession({
       setShowNewFolderInput(false);
       setNewFolderName("");
 
-      // Refresh the parent listing so the new folder appears, expand the
-      // parent, and select the freshly-created folder. Mirrors the
-      // expectation: "I created it because I want to put my files there."
-      if (!(await loadChildren(parent)) || session !== generation.current) return;
-      setTree((t) => ({ ...t, [parent]: { ...t[parent], expanded: true } }));
       setSelectedPrefix(fullPrefix);
       setConflicts(null);
-      await loadChildren(fullPrefix);
+      setTreeFilter("");
+      // Creating "new/album" writes one marker. Load each parent so the
+      // selected row and its inline folder editor are both reachable.
+      let path = selectedPrefix;
+      for (const segment of name.split("/")) {
+        if (!(await loadChildren(path, true)) || session !== generation.current) return;
+        path += segment + "/";
+      }
+      await loadChildren(fullPrefix, true);
     } catch (err) {
       if (session === generation.current) {
         toast.error(`Failed to create folder: ${err instanceof Error ? err.message : String(err)}`);
@@ -287,13 +288,14 @@ function CopySession({
   };
 
   async function handleConfirm(choice?: "skip" | "keep") {
-    if (busy || !ready || !src || !dst || !keys.length) return;
+    if (!canSubmit || !src || !dst) return;
     const session = generation.current;
-    const active = () => session === generation.current &&
-      profiles === useAppStore.getState().connections &&
-      srcPrefix === useAppStore.getState().prefix &&
-      srcConnectionId === useAppStore.getState().selectedConnectionId &&
-      srcBucket === useAppStore.getState().selectedBucket;
+    const active = () => {
+      const state = useAppStore.getState();
+      return session === generation.current &&
+        profiles === state.connections && srcPrefix === state.prefix &&
+        srcConnectionId === state.selectedConnectionId && srcBucket === state.selectedBucket;
+    };
     if (!active()) return;
     setExpanding(true);
     try {
@@ -364,10 +366,13 @@ function CopySession({
     ? targetKey(target, keys[0])
     : null;
 
+  // Keep the inline form reachable even if its parent was filtered or collapsed.
+  const containsEditor = (prefix: string) => showNewFolderInput && selectedPrefix.startsWith(prefix);
+
   function renderNode(prefix: string, depth: number): React.ReactNode {
     const node = tree[prefix];
     const isSelected = selectedPrefix === prefix;
-    const isExpanded = !!node?.expanded;
+    const isExpanded = containsEditor(prefix) || !!node?.expanded;
     const isRoot = prefix === "";
     const label = isRoot
       ? dstBucket || "bucket"
@@ -403,6 +408,7 @@ function CopySession({
             )}
             aria-label={isExpanded ? `Collapse ${label}` : `Expand ${label}`}
             aria-expanded={isExpanded}
+            disabled={containsEditor(prefix)}
             data-testid={`copy-tree-disclosure-${prefix || "__root__"}`}
           >
             <ChevronRight className="w-3.5 h-3.5" />
@@ -466,15 +472,12 @@ function CopySession({
           const name =
             folderPrefix.replace(/\/$/, "").split("/").pop()?.toLowerCase() ??
             "";
-          if (!q || name.includes(q)) return true;
+          if (containsEditor(folderPrefix) || name.includes(q)) return true;
           const n = tree[folderPrefix];
           if (!n || n.loading || n.error || !n.children) return false;
           return n.children.some((childPrefix) => nodeHasMatch(childPrefix));
         };
-        const matchedChildren = node.children.filter((child) => {
-          if (!q) return true;
-          return nodeHasMatch(child);
-        });
+        const matchedChildren = q ? node.children.filter(nodeHasMatch) : node.children;
         if (matchedChildren.length === 0 && q) {
           rows.push(
             <li key={`nomatch-${prefix}`}>
@@ -634,34 +637,8 @@ function CopySession({
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => {
-                setShowNewFolderInput(true);
-                // Ensure the parent has a tree entry, is expanded, and its
-                // children are loaded so the inline input renders under it.
-                setTree((t) => {
-                  const p = t[selectedPrefix];
-                  return {
-                    ...t,
-                    [selectedPrefix]: p
-                      ? { ...p, expanded: true }
-                      : {
-                          prefix: selectedPrefix,
-                          children: null,
-                          loading: false,
-                          error: null,
-                          expanded: true,
-                        },
-                  };
-                });
-                if (
-                  !tree[selectedPrefix] ||
-                  (tree[selectedPrefix].children == null &&
-                    !tree[selectedPrefix].loading)
-                ) {
-                  void loadChildren(selectedPrefix);
-                }
-              }}
-              disabled={!ready || busy}
+              onClick={() => setShowNewFolderInput(true)}
+              disabled={!ready || busy || showNewFolderInput}
               data-testid="copy-create-folder-button"
             >
               <FolderPlus className="w-3.5 h-3.5" />
@@ -721,13 +698,13 @@ function CopySession({
           <Button variant="secondary" onClick={close}>Cancel</Button>
           {conflicts ? (
             <>
-              <Button variant="secondary" disabled={!ready || busy} onClick={() => handleConfirm("skip")}>Skip</Button>
-              <Button disabled={!ready || busy} onClick={() => handleConfirm("keep")}>Keep both</Button>
+              <Button variant="secondary" disabled={!canSubmit} onClick={() => handleConfirm("skip")}>Skip</Button>
+              <Button disabled={!canSubmit} onClick={() => handleConfirm("keep")}>Keep both</Button>
             </>
           ) : (
             <Button
               onClick={() => handleConfirm()}
-              disabled={keys.length === 0 || !ready || busy}
+              disabled={!canSubmit}
               data-testid="copy-confirm-button"
             >
               {expanding ? "Checking…" : verb}

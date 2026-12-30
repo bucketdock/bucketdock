@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 // ── Tauri command mocks ──────────────────────────────────────────────────────
@@ -182,6 +182,56 @@ describe("CopyToModal tree picker", () => {
 });
 
 describe("CopyToModal Create Folder", () => {
+  it("keeps the editor reachable after creating multiple folder levels at once", async () => {
+    const user = userEvent.setup();
+    renderModal();
+    await user.click(await screen.findByTestId("copy-tree-row-photos/"));
+    await user.click(screen.getByTestId("copy-create-folder-button"));
+    await user.type(screen.getByTestId("copy-new-folder-input"), "new/album");
+    listObjectsMock.mockImplementation(async (_conn, _bucket, prefix) => {
+      if (prefix === "photos/") return { folders: ["photos/new/"], files: [] };
+      if (prefix === "photos/new/") return { folders: ["photos/new/album/"], files: [] };
+      return { folders: [], files: [] };
+    });
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(screen.getByTestId("copy-create-folder-button")).toBeEnabled());
+    expect(screen.getByTestId("copy-destination")).toHaveTextContent("src-bucket/photos/new/album/");
+    await user.click(screen.getByTestId("copy-create-folder-button"));
+    expect(screen.getByTestId("copy-new-folder-input")).toHaveFocus();
+    expect(screen.getByTestId("copy-confirm-button")).toBeDisabled();
+  });
+
+  it("does not fall back to the parent if the new path cannot be listed", async () => {
+    const user = userEvent.setup();
+    renderModal();
+    await user.click(await screen.findByTestId("copy-tree-row-photos/"));
+    await user.click(screen.getByTestId("copy-create-folder-button"));
+    await user.type(screen.getByTestId("copy-new-folder-input"), "new/album");
+    listObjectsMock
+      .mockResolvedValueOnce({ folders: ["photos/new/"], files: [] })
+      .mockRejectedValueOnce(new Error("Access denied"));
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(await screen.findByText(/Access denied/)).toBeVisible();
+    expect(screen.getByTestId("copy-destination")).toHaveTextContent("src-bucket/photos/new/album/");
+    expect(screen.getByTestId("copy-confirm-button")).toBeDisabled();
+    expect(enqueueCopyMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the folder editor available when the selected parent is filtered or collapsed", async () => {
+    const user = userEvent.setup();
+    renderModal();
+    await user.click(await screen.findByTestId("copy-tree-row-photos/"));
+    await user.type(screen.getByTestId("copy-tree-filter"), "docs");
+    await user.click(screen.getByTestId("copy-tree-disclosure-__root__"));
+    await user.click(screen.getByTestId("copy-create-folder-button"));
+
+    expect(screen.getByTestId("copy-new-folder-input")).toHaveFocus();
+    expect(screen.getByTestId("copy-confirm-button")).toBeDisabled();
+    const tree = screen.getByRole("list", { name: "Destination folder tree" });
+    await user.click(within(tree).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByTestId("copy-confirm-button")).toBeEnabled();
+  });
+
   it("creates a folder under the selected destination and selects it", async () => {
     const user = userEvent.setup();
     renderModal();
@@ -191,6 +241,7 @@ describe("CopyToModal Create Folder", () => {
 
     const input = await screen.findByTestId("copy-new-folder-input");
     await user.type(input, "new-album");
+    expect(screen.getByTestId("copy-confirm-button")).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Create" }));
 
     await waitFor(() =>
@@ -205,6 +256,7 @@ describe("CopyToModal Create Folder", () => {
         "src-bucket/photos/new-album/",
       ),
     );
+    expect(screen.getByTestId("copy-confirm-button")).toBeEnabled();
   });
 });
 
