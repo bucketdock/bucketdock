@@ -32,9 +32,10 @@ export function checkedObjects(t: CopyTarget, groups: TransferGroup[]) {
   return objects;
 }
 
-function usableEtag(value?: string | null) {
+/** A wildcard authorizes any version, so it cannot identify a reviewed object. */
+export function usableEtag(value?: string | null) {
   const etag = value?.trim().replace(/^"+|"+$/g, "").trim();
-  return etag && etag !== "*" ? etag : null;
+  return etag && etag !== "*" && !/["\r\n]/.test(etag) ? etag : null;
 }
 
 export async function planTransfer(

@@ -1452,9 +1452,9 @@ describe("ObjectBrowser header layout", () => {
 });
 
 describe("ObjectBrowser delete flow", () => {
-  it("blocks deletion when the listing lacks an ETag and metadata lookup fails", async () => {
+  it.each([null, " * ", "  ", '"*"', 'a"b'])("blocks deletion on unusable ETag %j and failed metadata lookup", async (etag) => {
     listObjectsMock.mockResolvedValueOnce({
-      files: [{ key: "missing.csv", size: 31, etag: null }], folders: [],
+      files: [{ key: "missing.csv", size: 31, etag }], folders: [],
     });
     getObjectMetadataMock.mockRejectedValueOnce(new Error("Cannot read metadata"));
     render(<ObjectBrowser />);
@@ -1464,6 +1464,16 @@ describe("ObjectBrowser delete flow", () => {
     expect(getObjectMetadataMock).toHaveBeenCalledWith("c1", "my-bucket", "missing.csv");
     expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
     expect(enqueueDeleteMock).not.toHaveBeenCalled();
+  });
+
+  it("blocks deletion when folder enumeration and metadata both lack a specific ETag", async () => {
+    listKeysUnderMock.mockResolvedValueOnce([{ key: "photos/file.jpg", size: 42, etag: null }]);
+    getObjectMetadataMock.mockResolvedValueOnce({ etag: " * ", size: 42 });
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("photos"));
+    fireEvent.click(screen.getByText("Delete"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cannot verify");
+    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
   });
 
   it("does not allow deletion when recursive enumeration fails", async () => {

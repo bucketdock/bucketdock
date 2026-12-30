@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { getObjectMetadata, listKeysUnder, type Connection, type ObjectInfo, type ReviewedObject } from "@/lib/tauri";
+import { usableEtag } from "@/lib/transfer-plan";
 import { Button } from "./ui/button";
 import { Modal } from "./ui/modal";
 
@@ -18,7 +19,7 @@ interface Props {
 
 export function DeleteObjectsDialog({ connection, bucket, selected, onClose, onConfirm }: Props) {
   const recursive = selected.some(({ key }) => key.endsWith("/"));
-  const needsListing = recursive || selected.some(({ etag }) => !etag || etag === "*");
+  const needsListing = recursive || selected.some(({ etag }) => !usableEtag(etag));
   const [objects, setObjects] = React.useState<Target[] | null>(needsListing ? null : selected);
   const [error, setError] = React.useState<string | null>(null);
   const [page, setPage] = React.useState(0);
@@ -47,10 +48,10 @@ export function DeleteObjectsDialog({ connection, bucket, selected, onClose, onC
       // Some providers omit the ETag in listings. Resolve it before review,
       // never after the user has confirmed a different set of objects.
       for (const [key, object] of targets) {
-        if (object.etag && object.etag !== "*") continue;
+        if (usableEtag(object.etag)) continue;
         const { etag, size } = await getObjectMetadata(connection.id, bucket, key);
         if (!active) return;
-        if (!etag || etag === "*") throw new Error(`Cannot verify “${key}”.`);
+        if (!usableEtag(etag)) throw new Error(`Cannot verify “${key}”.`);
         targets.set(key, { key, size, etag });
       }
       setObjects([...targets.values()]);

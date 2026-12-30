@@ -99,9 +99,9 @@ it("keeps the approved download root separate from an object path", () => {
   );
 });
 
-it("cannot start an unverified delete even if the dialog is bypassed", () => {
+it.each([null, " * ", '"*"', " "])("blocks an unverified delete with ETag %j even if the dialog is bypassed", (etag) => {
   expect(() => store().enqueueDelete({
-    connectionId: "c1", bucket: "b", objects: [{ key: "new", etag: null }], name: "Delete",
+    connectionId: "c1", bucket: "b", objects: [{ key: "new", etag }], name: "Delete",
   })).toThrow(/reviewed/);
   expect(ipc.deleteTracked).not.toHaveBeenCalled();
 });

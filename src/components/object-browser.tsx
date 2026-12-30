@@ -42,6 +42,7 @@ import {
 } from "@/lib/tauri";
 import { useAppStore } from "@/store/app-store";
 import { useTransfersStore } from "@/store/transfers-store";
+import { usableEtag } from "@/lib/transfer-plan";
 import { fileExtension, s3DefaultContentType } from "@/lib/mime";
 import CopyToModal from "@/components/copy-to-modal";
 import { DeleteObjectsDialog } from "@/components/delete-objects-dialog";
@@ -1166,15 +1167,14 @@ export default function ObjectBrowser() {
 
   // If listing metadata is incomplete, obtain the source identity while the
   // dialog is open. A closed or replaced dialog must not receive the result.
-  const checkingRename = modal?.type === "rename" && !modal.isFolder &&
-    (!modal.etag?.trim() || modal.etag.trim() === "*");
+  const checkingRename = modal?.type === "rename" && !modal.isFolder && !usableEtag(modal.etag);
   React.useEffect(() => {
     if (!checkingRename || modal?.type !== "rename" || !connId || !bucket) return;
     let active = true;
     getObjectMetadata(connId, bucket, modal.key)
       .then(({ etag }) => {
         if (!active || !isCurrentLocation()) return;
-        if (!etag?.trim() || etag.trim() === "*") throw new Error("Missing ETag");
+        if (!usableEtag(etag)) throw new Error("Missing ETag");
         setModal((current) => current === modal ? { ...modal, etag } : current);
       })
       .catch(() => {

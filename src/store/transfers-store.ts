@@ -3,6 +3,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import { useAppStore } from "./app-store";
+import { usableEtag } from "@/lib/transfer-plan";
 import {
   cancelTransfer,
   uploadFileTracked,
@@ -310,7 +311,7 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
   },
 
   enqueueDelete: ({ connectionId, bucket, objects, name, subtitle }) => {
-    if (!objects.length || objects.some((o) => !o.key || !o.etag)) {
+    if (!objects.length || objects.some((o) => !o.key || !usableEtag(o.etag))) {
       throw new Error("Cannot delete without a reviewed object version.");
     }
     const id = newId();
