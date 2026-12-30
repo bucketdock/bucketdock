@@ -4,7 +4,7 @@ import * as React from "react";
 import { HardDrive, RotateCw, Edit2 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 
-import { isTauri } from "@/lib/tauri";
+import { isTauri, type Connection } from "@/lib/tauri";
 import { loadConnectionBuckets, selectListedBucket } from "@/lib/connection-buckets";
 import { friendlyConnectionError } from "@/lib/connection-errors";
 import { useAppStore } from "@/store/app-store";
@@ -50,26 +50,30 @@ function ConnectionBuckets({ connectionId }: BucketsPaneProps) {
     s.connections.find((c) => c.id === connectionId),
   );
 
-  const [refreshing, setRefreshing] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  const [refreshing, setRefreshing] = React.useState<Connection | null>(null);
+  const [failure, setFailure] = React.useState<{ connection: Connection; message: string } | null>(null);
   const [editOpen, setEditOpen] = React.useState(false);
-  const loading = refreshing || (!buckets && !error && isTauri());
+  const error = failure && failure.connection === connection ? failure.message : null;
+  const loading = refreshing === connection || (!buckets && !error && isTauri());
 
   const loadBuckets = React.useCallback(() => {
     if (!isTauri() || !connection) return;
-    return loadConnectionBuckets(connection)
-      .then(() => setError(null))
-      .catch((e) => {
-        if (!useAppStore.getState().connections.includes(connection)) return;
-        setError(typeof e === "string" ? e : (e as Error).message);
-      })
-      .finally(() => setRefreshing(false));
+    const finish = (message: string | null) => {
+      // An edit keeps the ID. A late success must not clear the new profile's Retry.
+      if (!useAppStore.getState().connections.includes(connection)) return;
+      setFailure(message === null ? null : { connection, message });
+      setRefreshing(null);
+    };
+    return loadConnectionBuckets(connection).then(
+      () => finish(null),
+      (error) => finish(error instanceof Error ? error.message : String(error)),
+    );
   }, [connection]);
 
   function refresh() {
-    if (!isTauri()) return;
-    setRefreshing(true);
-    setError(null);
+    if (!isTauri() || !connection) return;
+    setRefreshing(connection);
+    setFailure(null);
     void loadBuckets();
   }
 
@@ -169,7 +173,7 @@ function ConnectionBuckets({ connectionId }: BucketsPaneProps) {
             {(buckets ?? []).map((b) => (
               <button
                 key={b.name}
-                  onClick={() => connection && selectListedBucket(connection, b)}
+                onClick={() => connection && selectListedBucket(connection, b)}
                 className="group flex flex-col items-start gap-2 p-4 rounded-lg border border-black/10 dark:border-white/10 bg-white/60 dark:bg-neutral-900/60 hover:border-blue-500/50 hover:bg-blue-50/40 dark:hover:bg-blue-950/30 hover:shadow-sm transition-all text-left"
               >
                 <HardDrive className="w-6 h-6 text-blue-500 group-hover:text-blue-600" />

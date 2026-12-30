@@ -180,7 +180,6 @@ export default function ConnectionsSidebar() {
             const isSelected = conn.id === selectedConnectionId;
             const connBuckets = buckets[conn.id] ?? null;
             const isLoading = !connBuckets && failedConnection !== conn;
-            const filteredBuckets = connBuckets;
 
             return (
               <div key={conn.id}>
@@ -230,13 +229,13 @@ export default function ConnectionsSidebar() {
                           <Skeleton className="h-4 w-full" />
                         </div>
                       ))
-                    ) : filteredBuckets ? (
-                      filteredBuckets.length === 0 ? (
+                    ) : connBuckets ? (
+                      connBuckets.length === 0 ? (
                         <div className="px-8 py-2 text-xs text-neutral-400 dark:text-neutral-500">
                           No buckets found
                         </div>
                       ) : (
-                        filteredBuckets.map((b) => {
+                        connBuckets.map((b) => {
                           const isOpen = selectedBucket === b.name;
                           return (
                             <button

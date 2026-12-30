@@ -106,6 +106,19 @@ describe("BucketsPane", () => {
     expect(screen.getByRole("button", { name: "new" })).toBeVisible();
   });
 
+  it("keeps Retry available when a previous profile succeeds after the edited profile fails", async () => {
+    let finishOld!: (list: BucketInfo[]) => void;
+    listBucketsMock.mockReturnValueOnce(new Promise((resolve) => { finishOld = resolve; }));
+    listBucketsMock.mockRejectedValueOnce(new Error("Access denied"));
+    render(<BucketsPane connectionId="c1" />);
+    await act(async () => {
+      useAppStore.getState().updateConnectionLocal({ ...connections[0], region: "eu-west-1" });
+    });
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+    await act(async () => { finishOld([]); });
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+  });
+
   it("uses cached buckets until refreshed and lets the user select a new bucket", async () => {
     const user = userEvent.setup();
     useAppStore.setState({
