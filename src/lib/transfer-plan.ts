@@ -79,6 +79,10 @@ export async function planTransfer(
   return groups;
 }
 
+export function hasConflict(group: TransferGroup, existing: ReadonlySet<string>) {
+  return existing.has(group.target) || group.objects.some(({ dstKey }) => existing.has(dstKey));
+}
+
 /** Resolve conflicts against the same manifest the user saw. Never split a
  * folder move into a mix of skipped and deleted originals. */
 export function resolveConflicts(
@@ -87,6 +91,8 @@ export function resolveConflicts(
   choice: "skip" | "keep",
   t: CopyTarget,
 ): TransferGroup[] {
+  if (choice === "skip") return groups.filter((group) => !hasConflict(group, existing));
+
   // Reserve implicit folders too. A numbered folder must never merge with
   // a different group, even when their children have unrelated names.
   const reserved = new Set<string>();
@@ -101,13 +107,8 @@ export function resolveConflicts(
   if (t.srcConnectionId === t.dstConnectionId && t.srcBucket === t.dstBucket) {
     for (const key of t.selectedKeys) reserve(key);
   }
-  const result: TransferGroup[] = [];
-  for (const group of groups) {
-    if (!existing.has(group.target) && !group.objects.some((o) => existing.has(o.dstKey))) {
-      result.push(group);
-      continue;
-    }
-    if (choice === "skip") continue;
+  return groups.map((group) => {
+    if (!hasConflict(group, existing)) return group;
     let n = 2;
     let target = numberedName(group.target, n);
     while (reserved.has(target)) target = numberedName(group.target, ++n);
@@ -115,7 +116,6 @@ export function resolveConflicts(
     const objects = group.objects.map((o) => ({
       ...o, dstKey: target + o.dstKey.slice(group.target.length),
     }));
-    result.push({ ...group, target, objects });
-  }
-  return result;
+    return { ...group, target, objects };
+  });
 }

@@ -312,7 +312,7 @@ describe("transfer safety", () => {
   it("preserves paths when two selected files share a name", async () => {
     await submit(["a/report.csv", "b/report.csv"]);
     expect(existingObjectsMock).toHaveBeenCalledWith(
-      "c1", "src-bucket", ["photos/a/report.csv", "photos/b/report.csv"],
+      "c1", "src-bucket", ["photos/a/report.csv", "photos/b/report.csv"], [],
     );
     expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([
       { dstKey: "photos/a/report.csv" }, { dstKey: "photos/b/report.csv" },
@@ -378,6 +378,24 @@ describe("transfer safety", () => {
     expect(enqueueMoveMock).not.toHaveBeenCalled();
     await user.click(await screen.findByRole("button", { name: "Keep both" }));
     expect(enqueueMoveMock.mock.calls[0][0].objects[0].dstKey).toBe("photos/f (3).csv");
+  });
+
+  it("asks again if another folder becomes occupied while checking Keep both", async () => {
+    listKeysUnderMock.mockResolvedValue([{ key: "a/file", etag: "v1" }]);
+    existingObjectsMock
+      .mockResolvedValueOnce(["photos/f.csv"])
+      .mockResolvedValueOnce(["photos/a/"]);
+    const user = await submit(["f.csv", "a/", "unchanged"]);
+    expect(screen.getByRole("alert")).not.toHaveTextContent("photos/a/");
+
+    await user.click(screen.getByRole("button", { name: "Keep both" }));
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("2 destinations already exist");
+    expect(screen.getByRole("alert")).toHaveTextContent("photos/a/");
+
+    await user.click(screen.getByRole("button", { name: "Skip" }));
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([{ srcKey: "unchanged" }]);
+    expect(listKeysUnderMock).toHaveBeenCalledTimes(1);
   });
 
   it("keeps both without merging into a different selected implicit folder", async () => {

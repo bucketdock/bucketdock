@@ -25,9 +25,16 @@ import {
   existingObjects,
   createFolder,
   type BucketInfo,
+  type ObjectTransfer,
 } from "@/lib/tauri";
 import { endpointIdentity, targetKey, type CopyTarget } from "@/lib/copy-targets";
-import { checkedObjects, planTransfer, resolveConflicts, type TransferGroup } from "@/lib/transfer-plan";
+import {
+  checkedObjects,
+  hasConflict,
+  planTransfer,
+  resolveConflicts,
+  type TransferGroup,
+} from "@/lib/transfer-plan";
 
 export interface CopyToModalProps {
   open: boolean;
@@ -294,11 +301,13 @@ function CopySession({
         ? conflicts.groups
         : await planTransfer(target, active, snapshot, mode);
       if (!active()) return;
-      const taken = new Set(conflicts?.existing);
+      const reviewed = conflicts?.existing ?? new Set<string>();
+      const taken = new Set(reviewed);
       let groups = original;
+      let objects: ObjectTransfer[];
       for (let attempt = 0; ; attempt++) {
         if (choice) groups = resolveConflicts(original, taken, choice, target);
-        const objects = checkedObjects(target, groups);
+        objects = checkedObjects(target, groups);
         if (!objects.length) {
           toast.error("All items skipped. No changes were made.");
           setConflicts(null);
@@ -306,20 +315,20 @@ function CopySession({
         }
         const outputKeys = objects.map((o) => o.dstKey);
         const folders = groups.map((group) => group.target).filter((key) => key.endsWith("/"));
-        const occupied = folders.length
-          ? await existingObjects(dstConnId, dstBucket, outputKeys, folders)
-          : await existingObjects(dstConnId, dstBucket, outputKeys);
+        const occupied = await existingObjects(dstConnId, dstBucket, outputKeys, folders);
         if (!active()) return;
         if (!occupied.length) break;
         for (const key of occupied) taken.add(key);
-        // Keep both may also collide with an earlier numbered copy.
-        if (choice !== "keep" || attempt >= 9) {
+        // Only retry numbered alternatives automatically. A newly occupied
+        // original destination needs a fresh decision.
+        if (choice !== "keep" || attempt >= 9 || original.some((group) =>
+          hasConflict(group, taken) && !hasConflict(group, reviewed)
+        )) {
           setConflicts({ groups: original, existing: taken });
           return;
         }
       }
       const location = { srcConnectionId, srcBucket, dstConnectionId: dstConnId, dstBucket };
-      const objects = groups.flatMap((group) => group.objects);
       if (mode === "move") {
         enqueueMove({
           ...location, objects,
@@ -538,10 +547,7 @@ function CopySession({
   }
 
   const verb = mode === "move" ? "Move" : "Copy";
-  const occupied = conflicts?.groups.filter((group) =>
-    conflicts.existing.has(group.target) ||
-    group.objects.some(({ dstKey }) => conflicts.existing.has(dstKey)),
-  ) ?? [];
+  const occupied = conflicts?.groups.filter((group) => hasConflict(group, conflicts.existing)) ?? [];
 
   return (
     <Modal
