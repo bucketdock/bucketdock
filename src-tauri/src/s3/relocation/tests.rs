@@ -1,6 +1,6 @@
 //! Run the AWS SDK against an in-memory, ordered script. Any unexpected
 //! request (including an extra LIST or an unconditional DELETE) fails the test.
-use super::{ObjectTransfer, S3Client, TransferMode};
+use super::{CopyDestination, ObjectTransfer, S3Client, TransferMode};
 use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_runtime_api::client::http::{
@@ -342,13 +342,36 @@ fn move_item() -> ObjectTransfer {
 }
 
 #[tokio::test]
-async fn move_preserves_body_and_metadata_and_verifies_destination_receipt() {
-    let s3 = script(move_steps());
+async fn move_preserves_gzipped_css_and_metadata_and_verifies_destination_receipt() {
+    // gzip("body{color:red}") must travel as the original bytes with its encoding.
+    let css = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xffK\xcaO\xa9\xacN\xce\xcf\
+                \xc9/\xb2*JM\xa9\x05\x00\xbd\xa4L\x03\x0f\x00\x00\x00";
+    let mut steps = move_steps();
+    for step in &mut steps {
+        if step.route.starts_with("HEAD ") && step.response.status().is_success() {
+            step.response.headers_mut().insert("content-length", "35");
+            step.response
+                .headers_mut()
+                .insert("content-type", "text/css");
+            step.response
+                .headers_mut()
+                .insert("content-encoding", "gzip");
+        }
+    }
+    *steps[3].response.body_mut() = SdkBody::from(css.as_slice());
+    steps[4].payload = Some(css);
+    steps[4]
+        .headers
+        .retain(|(name, _)| !matches!(*name, "content-type" | "content-encoding"));
+    steps[4]
+        .headers
+        .extend([("content-type", "text/css"), ("content-encoding", "gzip")]);
+    let s3 = script(steps);
     let moved = s3
         .client()
         .transfer_objects(
             "source",
-            &s3.client(),
+            CopyDestination::ViaDisk(&s3.client()),
             "dest",
             vec![move_item()],
             TransferMode::Move(&super::MoveSummary::default()),
@@ -357,8 +380,174 @@ async fn move_preserves_body_and_metadata_and_verifies_destination_receipt() {
         )
         .await
         .unwrap();
-    assert_eq!(moved, 4);
+    assert_eq!(moved, css.len() as u64);
     s3.assert_finished();
+}
+
+#[tokio::test]
+async fn partial_cleanup_retry_skips_acknowledged_deletions() {
+    let mut steps = through_cleanup(412);
+    steps.remove(0); // A move already has its reviewed manifest.
+    steps.extend([
+        head("HEAD /source/new/b", "\"dst\""),
+        head("HEAD /source/old/b", "\"src-b\""),
+        delete("DELETE /source/old/b", "\"src-b\"", 204),
+    ]);
+    let s3 = script(steps);
+    let source = s3.client();
+    let stats = super::MoveSummary::default();
+    let second = ObjectTransfer {
+        src_key: "old/b".into(),
+        dst_key: "new/b".into(),
+        etag: Some("src-b".into()),
+        source_folder: Some("old/".into()),
+    };
+    source
+        .transfer_objects(
+            "source",
+            CopyDestination::SameClient,
+            "source",
+            vec![move_item(), second],
+            TransferMode::Move(&stats),
+            true,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stats.removed(), 1);
+    let retry = super::MoveSummary::default();
+    source
+        .finish_move(
+            "source",
+            &source,
+            "source",
+            stats.take_pending().unwrap(),
+            Some(&retry),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.removed(), 2);
+    s3.assert_finished();
+}
+
+#[tokio::test]
+async fn retry_cleanup_rechecks_both_sides_without_recopying() {
+    let mut steps = move_steps();
+    *steps.last_mut().unwrap() = delete("DELETE /source/old/a", "\"src\"", 412);
+    steps.extend([
+        head("HEAD /dest/new/a", "\"dst\""),
+        head("HEAD /source/old/a", "\"src\""),
+        delete("DELETE /source/old/a", "\"src\"", 204),
+    ]);
+    let s3 = script(steps);
+    let source = s3.client();
+    let dest = s3.client();
+    let stats = super::MoveSummary::default();
+    let error = source
+        .transfer_objects(
+            "source",
+            CopyDestination::ViaDisk(&dest),
+            "dest",
+            vec![move_item()],
+            TransferMode::Move(&stats),
+            false,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Removed 0 originals"));
+    let pending = stats.take_pending().unwrap();
+    assert!(stats.take_pending().is_none());
+    let retry = super::MoveSummary::default();
+    let moved = source
+        .finish_move("source", &dest, "dest", pending, Some(&retry))
+        .await
+        .unwrap();
+    assert_eq!(moved, 4);
+    assert_eq!(retry.removed(), 1);
+    assert!(retry.take_pending().is_none());
+    s3.assert_finished();
+}
+
+#[tokio::test]
+async fn cleanup_retry_never_deletes_after_the_target_changes() {
+    let mut steps = move_steps();
+    *steps.last_mut().unwrap() = delete("DELETE /source/old/a", "\"src\"", 403);
+    let mut replacement = head("HEAD /dest/new/a", "\"dst\"");
+    replacement
+        .response
+        .headers_mut()
+        .insert("x-amz-version-id", "replacement");
+    steps.push(replacement);
+    let s3 = script(steps);
+    let source = s3.client();
+    let dest = s3.client();
+    let stats = super::MoveSummary::default();
+    source
+        .transfer_objects(
+            "source",
+            CopyDestination::ViaDisk(&dest),
+            "dest",
+            vec![move_item()],
+            TransferMode::Move(&stats),
+            false,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+    let pending = stats.take_pending().unwrap();
+    let retry = super::MoveSummary::default();
+    let error = source
+        .finish_move("source", &dest, "dest", pending, Some(&retry))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Destination changed"));
+    s3.assert_finished();
+}
+
+#[tokio::test]
+async fn move_rejects_replacement_between_the_write_and_first_head_even_with_same_etag() {
+    for server_side in [true, false] {
+        let mut steps = move_steps();
+        steps.truncate(6);
+        if server_side {
+            steps[4] = copy("PUT /dest/new/a", "source/old/a", "\"src\"");
+        }
+        steps[4]
+            .response
+            .headers_mut()
+            .insert("x-amz-version-id", "written");
+        steps[5]
+            .response
+            .headers_mut()
+            .insert("x-amz-version-id", "replacement");
+        if server_side {
+            steps.remove(3); // CopyObject does not download the source.
+        }
+        let mock = script(steps);
+        let client = mock.client();
+        let destination = if server_side {
+            CopyDestination::SameClient
+        } else {
+            CopyDestination::ViaDisk(&client)
+        };
+        let stats = super::MoveSummary::default();
+        let error = client
+            .transfer_objects(
+                "source",
+                destination,
+                "dest",
+                vec![move_item()],
+                TransferMode::Move(&stats),
+                false,
+                |_, _| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Destination changed"));
+        assert!(stats.take_pending().is_none());
+        mock.assert_finished();
+    }
 }
 
 #[tokio::test]
@@ -371,7 +560,7 @@ async fn move_stops_before_upload_if_get_returns_a_different_version() {
     let result = client
         .transfer_objects(
             "source",
-            &client,
+            CopyDestination::ViaDisk(&mock.client()),
             "dest",
             vec![move_item()],
             TransferMode::Move(&super::MoveSummary::default()),
@@ -392,13 +581,14 @@ async fn cancelling_at_each_request_stops_all_subsequent_io() {
         steps[index].pause = Some(notify);
         let s3 = script(steps);
         let client = s3.client();
+        let destination = s3.client();
         let stats = Arc::new(super::MoveSummary::default());
         let progress = stats.clone();
         let task = tokio::spawn(async move {
             client
                 .transfer_objects(
                     "source",
-                    &client,
+                    CopyDestination::ViaDisk(&destination),
                     "dest",
                     vec![move_item()],
                     TransferMode::Move(&progress),
@@ -569,7 +759,10 @@ async fn implicit_folder_rename_pins_missing_listing_etags_before_preflight() {
     assert!(err.to_string().contains("Source changed"));
 }
 
-async fn upload(steps: Vec<Step>, size: u64) -> crate::error::Result<(u64, Option<String>)> {
+async fn upload(
+    steps: Vec<Step>,
+    size: u64,
+) -> crate::error::Result<(u64, crate::s3::WriteReceipt)> {
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().set_len(size).unwrap();
     let mock = script(steps);
@@ -601,6 +794,128 @@ async fn upload_writes_only_if_the_key_is_still_available() {
 async fn upload_rejects_an_existing_key_before_sending_bytes() {
     let result = upload(vec![head("HEAD /dest/report", "\"original\"")], 4).await;
     assert!(result.unwrap_err().to_string().contains("already exists"));
+}
+
+#[tokio::test]
+async fn server_side_copy_at_the_limit_uses_the_destination_bucket_and_checks_the_receipt() {
+    let mut source = head("HEAD /source/old/a", "\"src\"");
+    let mut target = head("HEAD /dest/new/a", "\"dst\"");
+    let mut request = copy("PUT /dest/new/a", "source/old/a", "\"src\"");
+    for step in [&mut source, &mut target] {
+        step.response
+            .headers_mut()
+            .insert("content-length", "5000000000");
+        step.response
+            .headers_mut()
+            .insert("x-amz-website-redirect-location", "/latest");
+    }
+    request
+        .headers
+        .push(("x-amz-website-redirect-location", "/latest"));
+    let mock = script(vec![
+        step("HEAD /dest/new/a", 404, ""),
+        source,
+        request,
+        target,
+    ]);
+    let client = mock.client();
+    let bytes = client
+        .transfer_objects(
+            "source",
+            CopyDestination::SameClient,
+            "dest",
+            vec![move_item()],
+            TransferMode::Copy,
+            false,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, 5_000_000_000);
+    mock.assert_finished();
+}
+
+#[tokio::test]
+async fn unsupported_rename_and_header_edit_stop_before_the_first_write() {
+    let mut steps = through_first_copy();
+    steps.truncate(6);
+    steps[5]
+        .response
+        .headers_mut()
+        .insert("content-length", "5000000001");
+    assert!(rename(steps)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("5 GB"));
+
+    let mut source = head("HEAD /source/report", "\"original\"");
+    source
+        .response
+        .headers_mut()
+        .insert("content-length", "5000000001");
+    let mock = script(vec![source]);
+    let client = mock.client();
+    let original = client
+        .get_object_metadata("source", "report")
+        .await
+        .unwrap();
+    let err = client
+        .update_object_metadata("source", "report", &original, &original)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("5 GB"));
+    mock.assert_finished();
+}
+
+#[tokio::test]
+async fn server_copy_of_a_different_version_cannot_remove_the_original() {
+    let mut steps = through_first_copy();
+    steps.truncate(7);
+    steps[3]
+        .response
+        .headers_mut()
+        .insert("x-amz-version-id", "before");
+    steps[6]
+        .response
+        .headers_mut()
+        .insert("x-amz-copy-source-version-id", "after");
+    let error = rename(steps).await.unwrap_err();
+    assert!(error.to_string().contains("Source changed during copy"));
+}
+
+#[tokio::test]
+async fn partial_or_oversized_download_never_starts_an_upload() {
+    for partial in [true, false] {
+        let mut steps = move_steps();
+        steps.truncate(4);
+        if partial {
+            steps[3]
+                .response
+                .headers_mut()
+                .insert("content-range", "bytes 0-3/8");
+        } else {
+            *steps[3].response.body_mut() = SdkBody::from("extra");
+        }
+        let mock = script(steps);
+        let result = mock
+            .client()
+            .transfer_objects(
+                "source",
+                CopyDestination::ViaDisk(&mock.client()),
+                "dest",
+                vec![move_item()],
+                TransferMode::Move(&super::MoveSummary::default()),
+                false,
+                |_, _| {},
+            )
+            .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("All originals retained"));
+        mock.assert_finished();
+    }
 }
 
 #[tokio::test]

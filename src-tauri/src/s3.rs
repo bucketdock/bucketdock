@@ -8,7 +8,7 @@ mod deletion;
 pub use deletion::ReviewedObject;
 
 mod relocation;
-pub use relocation::{MoveSummary, ObjectTransfer, TransferMode};
+pub use relocation::{CopyDestination, MoveSummary, ObjectTransfer, TransferMode};
 
 /// Classify a single S3 Contents entry against the listing prefix.
 ///
@@ -181,6 +181,17 @@ fn percent_encode_key(key: &str) -> String {
 
 pub struct S3Client {
     client: aws_sdk_s3::Client,
+}
+
+// CopyObject is limited to 5 GB. Multipart uploads allow 10,000 parts
+// of up to 5 GiB each. Keep the usual 8 MiB parts for smaller uploads.
+const COPY_LIMIT: u64 = 5_000_000_000;
+
+/// Identity returned by the write itself, before the destination is read back.
+#[derive(Debug)]
+pub struct WriteReceipt {
+    etag: Option<String>,
+    version_id: Option<String>,
 }
 
 fn upload_part_size(bytes: u64) -> Result<u64> {
@@ -517,13 +528,11 @@ impl S3Client {
             content_language: resp.content_language().map(|s| s.to_string()),
             metadata: resp
                 .metadata()
-                .map(|m| {
-                    m.iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect()
-                })
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
-            size: resp.content_length().filter(|n| *n >= 0)
+            size: resp
+                .content_length()
+                .filter(|n| *n >= 0)
                 .ok_or_else(|| Error::S3("Missing or invalid object size".into()))?,
             last_modified: resp.last_modified().and_then(aws_timestamp),
             etag: resp.e_tag().map(|s| s.trim_matches('"').to_string()),
@@ -554,6 +563,12 @@ impl S3Client {
         edited: &ObjectMetadata,
     ) -> Result<()> {
         use aws_sdk_s3::types::MetadataDirective;
+
+        if original.size > COPY_LIMIT as i64 {
+            return Err(Error::Other(
+                "Editing headers is only supported for objects up to 5 GB.".into(),
+            ));
+        }
 
         // A metadata edit replaces all headers in a self-copy. An ETag alone
         // does not detect another editor changing only the headers.
@@ -601,7 +616,7 @@ impl S3Client {
         local_path: &str,
         source: Option<&ObjectMetadata>,
         mut on_progress: F,
-    ) -> Result<(u64, Option<String>)>
+    ) -> Result<(u64, WriteReceipt)>
     where
         F: FnMut(u64) + Send,
     {
@@ -652,7 +667,11 @@ impl S3Client {
                 .await
                 .map_err(fmt_sdk_err)?;
             on_progress(size);
-            return Ok((size, response.e_tag));
+            let receipt = WriteReceipt {
+                etag: response.e_tag,
+                version_id: response.version_id,
+            };
+            return Ok((size, receipt));
         }
 
         let create = self
@@ -751,7 +770,11 @@ impl S3Client {
                 .send()
                 .await
                 .map_err(fmt_sdk_err)?;
-            Ok((size, response.e_tag))
+            let receipt = WriteReceipt {
+                etag: response.e_tag,
+                version_id: response.version_id,
+            };
+            Ok((size, receipt))
         }
         .await;
         if result.is_ok() {

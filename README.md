@@ -79,9 +79,8 @@ Choose **Replace** when prompted.
 - Inline preview for images, audio, video, PDFs, and text files
 - Copy files between buckets, including across different connections and providers
 - Copy whole folders between buckets (recursive multi-file copy)
-- Move files and folders between buckets (copy-then-delete-source, where each
-  source is removed only after its own copy completes — partial / failed /
-  cancelled transfers leave the source untouched)
+- Move files and folders between buckets. BucketDock verifies every copy and its supported metadata before removing any originals. An interruption during cleanup can leave copies in both locations or some originals already removed.
+- Cross-provider copies use temporary disk space. Rename and Edit Headers support objects up to 5 GB each.
 - Copy / Move destination picker with a folder tree, lazy-expanded children
   on click, and an inline "New Folder" action so you can carve out a fresh
   destination without leaving the dialog

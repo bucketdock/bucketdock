@@ -1,8 +1,8 @@
 //! A move is a fixed list of verified copies, never a request to delete a prefix.
-use super::{etag, fmt_sdk_err, percent_encode_key, ObjectMetadata, S3Client};
+use super::{etag, fmt_sdk_err, percent_encode_key, ObjectMetadata, S3Client, WriteReceipt};
 use crate::error::{Error, Result};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::AsyncWriteExt;
 
@@ -22,6 +22,13 @@ pub enum TransferMode<'a> {
     Rename,
 }
 
+/// Only a single profile may use CopyObject. ViaDisk keeps requests to
+/// separate profiles independent even when their endpoints have aliases.
+pub enum CopyDestination<'a> {
+    SameClient,
+    ViaDisk(&'a S3Client),
+}
+
 /// Kept outside the cancellable task so an abort can still report exactly
 /// which steps were acknowledged by storage.
 #[derive(Default)]
@@ -30,16 +37,37 @@ pub struct MoveSummary {
     verified: AtomicUsize,
     removed: AtomicUsize,
     deleting: AtomicBool,
+    pending: std::sync::Mutex<Option<PendingCleanup>>,
+}
+
+/// Only items that passed copy verification and have no acknowledged
+/// deletion are eligible for cleanup. Receipts never leave the native process.
+pub struct PendingCleanup {
+    remaining: VecDeque<(PlannedCopy, CopyReceipt)>,
+    planned: usize,
+    bytes: u64,
 }
 
 impl MoveSummary {
+    pub fn take_pending(&self) -> Option<PendingCleanup> {
+        self.pending.lock().unwrap().take()
+    }
+
+    pub fn record_removed(&self, count: usize) {
+        self.removed.store(count, Ordering::Relaxed);
+    }
+
+    pub fn removed(&self) -> usize {
+        self.removed.load(Ordering::Relaxed)
+    }
+
     pub fn interrupted(&self) -> Option<String> {
         let planned = self.planned.load(Ordering::Relaxed);
         if planned == 0 {
             return None;
         }
         let verified = self.verified.load(Ordering::Relaxed);
-        let removed = self.removed.load(Ordering::Relaxed);
+        let removed = self.removed();
         let pending = if self.deleting.load(Ordering::Relaxed) {
             " One deletion was in flight. Check both locations."
         } else {
@@ -49,9 +77,16 @@ impl MoveSummary {
     }
 }
 
+struct CopyReceipt {
+    etag: String,
+    version_id: Option<String>,
+    last_modified: Option<time::OffsetDateTime>,
+}
+
 struct PlannedCopy {
     item: ObjectTransfer,
     source: ObjectMetadata,
+    server_side: bool,
 }
 
 pub(super) fn validate_rename_prefix(old: &str, new: &str) -> Result<()> {
@@ -209,7 +244,7 @@ impl S3Client {
         };
         self.transfer_objects(
             bucket,
-            self,
+            CopyDestination::SameClient,
             bucket,
             vec![item],
             TransferMode::Rename,
@@ -243,7 +278,7 @@ impl S3Client {
         let count = items.len() as u64;
         self.transfer_objects(
             bucket,
-            self,
+            CopyDestination::SameClient,
             bucket,
             items,
             TransferMode::Rename,
@@ -261,7 +296,7 @@ impl S3Client {
         dest_bucket: &str,
         entry: &PlannedCopy,
         mut progress: impl FnMut(u64) + Send,
-    ) -> Result<Option<String>> {
+    ) -> Result<WriteReceipt> {
         let expected = etag(entry.source.etag.as_deref())?;
         let response = self
             .client
@@ -274,7 +309,8 @@ impl S3Client {
             .map_err(fmt_sdk_err)?;
         // Verify the body itself before writing to the other bucket, even
         // when a compatible provider ignored the If-Match condition.
-        if etag(response.e_tag())? != expected
+        if response.content_range().is_some()
+            || etag(response.e_tag())? != expected
             || response.version_id() != entry.source.version_id.as_deref()
         {
             return Err(Error::S3("Source changed during download.".into()));
@@ -286,6 +322,11 @@ impl S3Client {
         let mut bytes = 0;
         let mut last = 0;
         while let Some(chunk) = body.next().await.transpose().map_err(fmt_sdk_err)? {
+            if bytes + chunk.len() as u64 > entry.source.size as u64 {
+                return Err(Error::S3(
+                    "Source download exceeded the expected size.".into(),
+                ));
+            }
             file.write_all(&chunk).await?;
             bytes += chunk.len() as u64;
             if bytes - last >= 256 * 1024 {
@@ -319,15 +360,15 @@ impl S3Client {
         dest: &Self,
         dest_bucket: &str,
         entry: &PlannedCopy,
-        mode: TransferMode<'_>,
         progress: impl FnMut(u64) + Send,
-    ) -> Result<String> {
+    ) -> Result<CopyReceipt> {
         let item = &entry.item;
-        let response_tag = if matches!(mode, TransferMode::Rename) {
+        let receipt = if entry.server_side {
             let tag = etag(entry.source.etag.as_deref())?;
-            self.client
+            let copied = self
+                .client
                 .copy_object()
-                .bucket(bucket)
+                .bucket(dest_bucket)
                 .key(&item.dst_key)
                 .copy_source(format!("{bucket}/{}", percent_encode_key(&item.src_key)))
                 .set_website_redirect_location(entry.source.redirect.clone())
@@ -335,18 +376,33 @@ impl S3Client {
                 .if_none_match("*")
                 .send()
                 .await
-                .map_err(fmt_sdk_err)?
-                .copy_object_result()
-                .and_then(|r| r.e_tag())
-                .map(str::to_owned)
+                .map_err(fmt_sdk_err)?;
+            if copied.copy_source_version_id() != entry.source.version_id.as_deref() {
+                return Err(Error::S3("Source changed during copy.".into()));
+            }
+            WriteReceipt {
+                etag: copied.copy_object_result.and_then(|r| r.e_tag),
+                version_id: copied.version_id,
+            }
         } else {
             self.copy_via_disk(bucket, dest, dest_bucket, entry, progress)
                 .await?
         };
-        let written = etag(response_tag.as_deref())?.to_owned();
+        let written = etag(receipt.etag.as_deref())?.to_owned();
         let target = dest.get_object_metadata(dest_bucket, &item.dst_key).await?;
+        // An intervening replacement can retain the ETag and all headers.
+        // Only the version acknowledged by this write can authorize cleanup.
+        if target.version_id != receipt.version_id {
+            return Err(Error::Other(
+                "Destination changed before verification.".into(),
+            ));
+        }
         check_copy(&entry.source, &target, &written)?;
-        Ok(written)
+        Ok(CopyReceipt {
+            etag: written,
+            version_id: target.version_id,
+            last_modified: target.last_modified,
+        })
     }
 
     /// The caller passes a fixed manifest of the selected objects.
@@ -354,13 +410,17 @@ impl S3Client {
     pub async fn transfer_objects(
         &self,
         bucket: &str,
-        dest: &Self,
+        destination: CopyDestination<'_>,
         dest_bucket: &str,
         items: Vec<ObjectTransfer>,
         mode: TransferMode<'_>,
         same_bucket: bool,
         mut progress: impl FnMut(u64, u64) + Send,
     ) -> Result<u64> {
+        let (dest, can_copy_on_server) = match destination {
+            CopyDestination::SameClient => (self, true),
+            CopyDestination::ViaDisk(client) => (client, false),
+        };
         let target_folders = validate_plan(&items, same_bucket)?;
         if let TransferMode::Move(stats) = mode {
             stats.planned.store(items.len(), Ordering::Relaxed);
@@ -381,6 +441,7 @@ impl S3Client {
             }
         }
         let mut plan = Vec::with_capacity(items.len());
+        let mut temporary_bytes = 0;
         let mut total = 0;
         for item in items {
             if dest.object_exists(dest_bucket, &item.dst_key).await? {
@@ -396,15 +457,42 @@ impl S3Client {
                     return Err(Error::Other(format!("Source changed: {}", item.src_key)));
                 }
             }
-            total += source.size as u64;
-            plan.push(PlannedCopy { item, source });
+            let size = source.size as u64;
+            if matches!(mode, TransferMode::Rename) && size > super::COPY_LIMIT {
+                return Err(Error::Other(format!(
+                    "Cannot rename “{}”. Renaming supports objects up to 5 GB.",
+                    item.src_key
+                )));
+            }
+            let server_side = can_copy_on_server && size <= super::COPY_LIMIT;
+            if !server_side {
+                super::upload_part_size(size)?;
+                source.expires_date()?;
+                temporary_bytes = temporary_bytes.max(size);
+            }
+            total += size;
+            plan.push(PlannedCopy {
+                item,
+                source,
+                server_side,
+            });
+        }
+        // Copies within this operation are sequential. Space is needed for
+        // the largest staged file, and can still change while copying.
+        if temporary_bytes > 0 {
+            let volume = rustix::fs::statvfs(std::env::temp_dir()).map_err(std::io::Error::from)?;
+            if temporary_bytes > volume.f_bavail.saturating_mul(volume.f_frsize) {
+                return Err(Error::Other(format!(
+                    "Not enough temporary disk space. This copy needs {temporary_bytes} bytes."
+                )));
+            }
         }
         let mut loaded = 0;
         let mut receipts = Vec::with_capacity(plan.len());
         progress(0, total);
         for entry in &plan {
             let written = self
-                .copy_and_verify(bucket, dest, dest_bucket, entry, mode, |n| {
+                .copy_and_verify(bucket, dest, dest_bucket, entry, |n| {
                     progress(loaded + n, total)
                 })
                 .await
@@ -427,11 +515,46 @@ impl S3Client {
             return Ok(loaded);
         }
 
-        for (index, (entry, receipt)) in plan.iter().zip(receipts).enumerate() {
+        let pending = PendingCleanup {
+            planned: plan.len(),
+            remaining: plan.into_iter().zip(receipts).collect(),
+            bytes: loaded,
+        };
+        let stats = match mode {
+            TransferMode::Move(stats) => Some(stats),
+            _ => None,
+        };
+        self.finish_move(bucket, dest, dest_bucket, pending, stats)
+            .await
+    }
+
+    pub async fn finish_move(
+        &self,
+        bucket: &str,
+        dest: &Self,
+        dest_bucket: &str,
+        mut pending: PendingCleanup,
+        stats: Option<&MoveSummary>,
+    ) -> Result<u64> {
+        let planned = pending.planned;
+        if let Some(stats) = stats {
+            stats.planned.store(planned, Ordering::Relaxed);
+            stats.verified.store(planned, Ordering::Relaxed);
+            stats.record_removed(planned - pending.remaining.len());
+        }
+        while let Some((entry, receipt)) = pending.remaining.front() {
+            let removed = planned - pending.remaining.len();
             let item = &entry.item;
             let cleanup = async {
                 let target = dest.get_object_metadata(dest_bucket, &item.dst_key).await?;
-                check_copy(&entry.source, &target, &receipt)?;
+                check_copy(&entry.source, &target, &receipt.etag)?;
+                if target.version_id != receipt.version_id
+                    || target.last_modified != receipt.last_modified
+                {
+                    return Err(Error::Other(
+                        "Destination changed after verification".into(),
+                    ));
+                }
                 let now = self.get_object_metadata(bucket, &item.src_key).await?;
                 if now != entry.source {
                     return Err(Error::Other("Source changed during transfer".into()));
@@ -440,7 +563,7 @@ impl S3Client {
                 // Give an already-requested abort a checkpoint even if every
                 // preceding request completed in a single poll.
                 tokio::task::yield_now().await;
-                if let TransferMode::Move(stats) = mode {
+                if let Some(stats) = stats {
                     stats.deleting.store(true, Ordering::Relaxed);
                 }
                 self.client
@@ -451,22 +574,27 @@ impl S3Client {
                     .send()
                     .await
                     .map_err(fmt_sdk_err)?;
-                if let TransferMode::Move(stats) = mode {
-                    stats.removed.store(index + 1, Ordering::Relaxed);
+                if let Some(stats) = stats {
+                    stats.record_removed(removed + 1);
                     stats.deleting.store(false, Ordering::Relaxed);
                 }
                 Ok(())
             }
             .await;
             if let Err(e) = cleanup {
-                return Err(Error::Other(format!(
-                    "Copied {} objects. Removed {index} originals. Cleanup stopped at {}: {e}",
-                    plan.len(),
+                let remaining = pending.remaining.len();
+                let error = Error::Other(format!(
+                    "Copied {planned} objects. Removed {removed} originals. Cleanup stopped at {}: {e}. {remaining} deletions unconfirmed.",
                     item.src_key
-                )));
+                ));
+                if let Some(stats) = stats {
+                    *stats.pending.lock().unwrap() = Some(pending);
+                }
+                return Err(error);
             }
+            pending.remaining.pop_front();
         }
-        Ok(loaded)
+        Ok(pending.bytes)
     }
 }
 

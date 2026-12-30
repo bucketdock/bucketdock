@@ -593,6 +593,9 @@ function CopySession({
             </>
           )}
         </p>
+        <p className="text-xs text-neutral-500 dark:text-neutral-400">
+          Copies preserve standard content headers and user metadata. Destination permissions and bucket settings may differ.
+        </p>
 
         <div className="grid grid-cols-2 gap-3">
           <div>

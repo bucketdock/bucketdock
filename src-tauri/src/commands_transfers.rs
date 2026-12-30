@@ -4,7 +4,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::{Error, Result};
 use crate::s3::{
-    ConnectionLike, MoveSummary, ObjectTransfer, ReviewedObject, S3Client, TransferMode,
+    ConnectionLike, CopyDestination, MoveSummary, ObjectTransfer, ReviewedObject, S3Client,
+    TransferMode,
 };
 use crate::state::AppState;
 
@@ -235,7 +236,16 @@ pub async fn transfer_objects_tracked(
                 .await
                 .expect("upload semaphore is never closed");
             let source = S3Client::from_connection(&src).await?;
-            let destination = S3Client::from_connection(&dst).await?;
+            let other;
+            let destination = if src_connection_id == dst_connection_id
+                && src.provider == "aws"
+                && src.endpoint.as_deref().is_none_or(str::is_empty)
+            {
+                CopyDestination::SameClient
+            } else {
+                other = S3Client::from_connection(&dst).await?;
+                CopyDestination::ViaDisk(&other)
+            };
             let mode = if move_source {
                 TransferMode::Move(&summary)
             } else {
@@ -244,7 +254,7 @@ pub async fn transfer_objects_tracked(
             source
                 .transfer_objects(
                     &src_bucket,
-                    &destination,
+                    destination,
                     &dst_bucket,
                     objects,
                     mode,

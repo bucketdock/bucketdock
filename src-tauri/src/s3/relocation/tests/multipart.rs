@@ -135,3 +135,82 @@ async fn same_size_replacement_before_multipart_completion_is_aborted() {
     assert!(result.unwrap_err().to_string().contains("File changed"));
     mock.assert_finished();
 }
+
+#[tokio::test]
+async fn multipart_copy_streams_distinct_ranges_and_preserves_compressed_asset_headers() {
+    let mut source = head("HEAD /source/old/a", "\"src\"");
+    let mut target = head("HEAD /dest/new/a", "\"dst\"");
+    let mut initiate = step("POST /dest/new/a", 200, INITIATED);
+    for (name, value) in [
+        ("content-type", "text/css"),
+        ("content-encoding", "gzip"),
+        ("content-language", "en"),
+        ("content-disposition", "inline"),
+        ("cache-control", "max-age=300"),
+        ("expires", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ("x-amz-website-redirect-location", "/latest"),
+        ("x-amz-meta-owner", "test"),
+    ] {
+        source.response.headers_mut().insert(name, value);
+        target.response.headers_mut().insert(name, value);
+        initiate.headers.push((name, value));
+    }
+    source
+        .response
+        .headers_mut()
+        .insert("content-length", "8388612");
+    target
+        .response
+        .headers_mut()
+        .insert("content-length", "8388612");
+    let mut get = step("GET /source/old/a", 200, "");
+    get.response.headers_mut().insert("etag", "\"src\"");
+    let mut data = vec![0; PART as usize];
+    data.extend_from_slice(b"tail");
+    *get.response.body_mut() = SdkBody::from(data);
+    let mut first = step("PUT /dest/new/a?partNumber=1", 200, "");
+    first.headers.push(("content-length", "8388608"));
+    first.response.headers_mut().insert("etag", "\"one\"");
+    let mut last = step("PUT /dest/new/a?partNumber=2", 200, "");
+    last.payload = Some(b"tail");
+    last.response.headers_mut().insert("etag", "\"two\"");
+    let mut complete = step(
+        "POST /dest/new/a?uploadId=id",
+        200,
+        r#"<CompleteMultipartUploadResult><ETag>"dst"</ETag></CompleteMultipartUploadResult>"#,
+    );
+    complete.headers.push(("if-none-match", "*"));
+    complete
+        .response
+        .headers_mut()
+        .insert("x-amz-version-id", "multipart");
+    target
+        .response
+        .headers_mut()
+        .insert("x-amz-version-id", "multipart");
+    let mock = script(vec![
+        step("HEAD /dest/new/a", 404, ""),
+        source,
+        get,
+        initiate,
+        first,
+        last,
+        complete,
+        target,
+    ]);
+    let bytes = mock
+        .client()
+        .transfer_objects(
+            "source",
+            CopyDestination::ViaDisk(&mock.client()),
+            "dest",
+            vec![move_item()],
+            TransferMode::Copy,
+            false,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, PART + 4);
+    mock.assert_finished();
+}
