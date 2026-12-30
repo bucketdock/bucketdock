@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.1.19](https://github.com/bucketdock/bucketdock/compare/v0.1.18...v0.1.19) (2026-12-30)
+
+
+### Bug Fixes
+
+* bind deletes and renames to reviewed object versions ([3b45694](https://github.com/bucketdock/bucketdock/commit/3b4569485eb1d6618daa6e3e94b2f553621efdfb))
+* discard stale destinations and stop cancelled transfer planning ([f452363](https://github.com/bucketdock/bucketdock/commit/f4523636b3c5d836ed531e7f2b3bae0afd70e9ed))
+* guard transfer retries and honor early cancellation requests ([095a28b](https://github.com/bucketdock/bucketdock/commit/095a28b2593a3160a6d341f761adae39435a62fa))
+* isolate bucket requests and navigation by connection profile ([adb8827](https://github.com/bucketdock/bucketdock/commit/adb88279902f90f6736d1e2be1f133d86d5c0439))
+* keep bucket refresh errors tied to the active profile ([5e2b164](https://github.com/bucketdock/bucketdock/commit/5e2b164d7b762c6d1213461dc5fb6ecdaa9d2972))
+* keep local edits made during downloads ([da72790](https://github.com/bucketdock/bucketdock/commit/da72790dd874968f450fe4f75dc51d3e134199d7))
+* keep nested destinations visible and block transfers during folder creation ([f82d66b](https://github.com/bucketdock/bucketdock/commit/f82d66b41fdd3b9035498c82226417b825a12bcd))
+* keep transfer conflicts and actions visible in small windows ([6a44c9f](https://github.com/bucketdock/bucketdock/commit/6a44c9f58904ab54e2175e9fbe9027ff5fce2a4b))
+* preserve distinct file paths and report folder upload errors ([90056cf](https://github.com/bucketdock/bucketdock/commit/90056cf85cef55ab631cfb676437b7069a3a464c))
+* preserve download paths and publish completed files atomically ([33ad550](https://github.com/bucketdock/bucketdock/commit/33ad5507e599316623df75153e229ab6aa8c651e))
+* preserve saved credentials through failed writes and migrations ([85c8fb9](https://github.com/bucketdock/bucketdock/commit/85c8fb9ca9b9defb240f1d95090b6923d2f32d9a))
+* prevent copy and move conflicts with implicit folders and storage aliases ([07b1079](https://github.com/bucketdock/bucketdock/commit/07b1079754b85d1c2092b6671d2bffefe86693d0))
+* prevent single and multipart uploads from overwriting existing objects ([aa19e57](https://github.com/bucketdock/bucketdock/commit/aa19e570578fa8aa06aff8a5bd551b7993816f3d))
+* prevent stale metadata edits and preserve unedited headers ([53aee7e](https://github.com/bucketdock/bucketdock/commit/53aee7ecb3d3faf1c1c887633dab545aaf0ecb76))
+* protect saved credentials when connection settings are invalid ([addf781](https://github.com/bucketdock/bucketdock/commit/addf78163d10d441a99f90459b9433b4517736ec))
+* recover saved credentials after interrupted Keychain updates ([1ff8df0](https://github.com/bucketdock/bucketdock/commit/1ff8df0ee88d47b97eb3bde25d666523aa4b130b))
+* reject partial downloads before replacing local files ([a7f053b](https://github.com/bucketdock/bucketdock/commit/a7f053b2a07427acc29aaa2c8d99b78b7bb27699))
+* reject unusable ETags before deleting or renaming objects ([6638b07](https://github.com/bucketdock/bucketdock/commit/6638b077fc6a52eb72b31d94e2e0c5f4d2d0ec0c))
+* require fresh approval for new copy and move conflicts ([fbcc654](https://github.com/bucketdock/bucketdock/commit/fbcc65436defacc7a6bfbc7ee3a59eb85d481211))
+* resolve copy and move conflicts without overwriting existing objects ([dea6f05](https://github.com/bucketdock/bucketdock/commit/dea6f05120919bc038d941fbcbc9fd51f6ea9add))
+* restrict filtered selections and deletions to reviewed objects ([07303fd](https://github.com/bucketdock/bucketdock/commit/07303fd610bf51b2970e673561288b283d0fbc12))
+* validate saved bucket selections against the active profile ([5b7c4c5](https://github.com/bucketdock/bucketdock/commit/5b7c4c51d0b87e3b7fcfa68191998a37e5bb0afd))
+* verify move and rename copies before deleting unchanged sources ([8211ccf](https://github.com/bucketdock/bucketdock/commit/8211ccf9b5bd80f96670302823929b0c1e151bf1))
+* verify source versions before uploading copies and moves ([3a38a15](https://github.com/bucketdock/bucketdock/commit/3a38a15b826ea5c1f12bb625a60711e5dc1fd3b4))
+
+
+### Refactors
+
+* remove unused copy destination helpers ([0bf2028](https://github.com/bucketdock/bucketdock/commit/0bf202866e71e2a3a63de96e06d2fd06bb8d3050))
+* remove unused transfer commands and listing wrappers ([2de6966](https://github.com/bucketdock/bucketdock/commit/2de69669239bcc566298a35f550de9066708a0cc))
+* simplify browser state and refresh listings after transfers ([8b23302](https://github.com/bucketdock/bucketdock/commit/8b2330213825523b7605f95dabef0e81fe8d4d1d))
+
 ## [0.1.18](https://github.com/bucketdock/bucketdock/compare/v0.1.17...v0.1.18) (2026-12-18)
 
 
