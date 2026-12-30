@@ -520,3 +520,42 @@ async fn implicit_folder_rename_pins_missing_listing_etags_before_preflight() {
     .unwrap_err();
     assert!(err.to_string().contains("Source changed"));
 }
+
+#[tokio::test]
+async fn chunked_download_checks_identity_before_using_the_head_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("report");
+    std::fs::write(&target, b"local").unwrap();
+    let download = crate::downloads::Download::start(target.to_str().unwrap(), None).unwrap();
+    let mut get = step("GET /source/report", 200, "data");
+    get.response.headers_mut().insert("etag", "\"old\"");
+    let mock = script(vec![get, head("HEAD /source/report", "\"new\"")]);
+    let result = mock
+        .client()
+        .download_with_progress("source", "report", download, |_, _| {})
+        .await;
+    assert!(result.unwrap_err().to_string().contains("changed"));
+    assert_eq!(std::fs::read(target).unwrap(), b"local");
+    mock.assert_finished();
+}
+
+#[tokio::test]
+async fn partial_response_cannot_replace_a_complete_local_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("report");
+    std::fs::write(&target, b"local").unwrap();
+    let download = crate::downloads::Download::start(target.to_str().unwrap(), None).unwrap();
+    let mut get = step("GET /source/report", 206, "part");
+    get.response.headers_mut().insert("content-length", "4");
+    get.response
+        .headers_mut()
+        .insert("content-range", "bytes 0-3/256");
+    let mock = script(vec![get]);
+    let result = mock
+        .client()
+        .download_with_progress("source", "report", download, |_, _| {})
+        .await;
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(target).unwrap(), b"local");
+    mock.assert_finished();
+}

@@ -322,6 +322,11 @@ impl S3Client {
             .send()
             .await
             .map_err(fmt_sdk_err)?;
+        // A range response reports the size of the fragment as Content-Length.
+        // We requested the entire file and cannot publish a fragment.
+        if resp.content_range().is_some() {
+            return Err(Error::S3("Storage returned only part of the file.".into()));
+        }
         let expected = match resp.content_length().and_then(|n| u64::try_from(n).ok()) {
             Some(size) => size,
             None => {
@@ -334,7 +339,7 @@ impl S3Client {
                 current.size as u64
             }
         };
-        destination.write(resp.body, Some(expected), progress).await
+        destination.write(resp.body, expected, progress).await
     }
 
     // -----------------------------------------------------------------------

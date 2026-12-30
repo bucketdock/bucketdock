@@ -120,27 +120,22 @@ impl Download {
     pub(crate) async fn write(
         mut self,
         mut stream: ByteStream,
-        expected: Option<u64>,
+        expected: u64,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<u64> {
-        if expected.is_none() && matches!(self.on_conflict, OnConflict::Replace(_)) {
-            return Err(Error::S3(
-                "Cannot verify the download length. The original was kept.".into(),
-            ));
-        }
         let mut loaded = 0;
         let mut last_emit = 0;
-        progress(0, expected.unwrap_or(0));
+        progress(0, expected);
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| Error::S3(e.to_string()))?;
             self.file.write_all(&chunk).await?;
             loaded += chunk.len() as u64;
             if loaded - last_emit >= 256 * 1024 {
-                progress(loaded, expected.unwrap_or(0));
+                progress(loaded, expected);
                 last_emit = loaded;
             }
         }
-        if expected.is_some_and(|size| loaded != size) {
+        if loaded != expected {
             return Err(Error::S3(
                 "Downloaded size differs from Content-Length.".into(),
             ));
@@ -253,7 +248,7 @@ mod tests {
             let mut events = Vec::new();
             let bytes = Download::start(&relative, dir.path().to_str())
                 .unwrap()
-                .write(ByteStream::from_static(b"content"), Some(7), |n, total| {
+                .write(ByteStream::from_static(b"content"), 7, |n, total| {
                     events.push((n, total))
                 })
                 .await
@@ -273,14 +268,14 @@ mod tests {
         let path = destination.to_str().unwrap();
         let interrupted = Download::start(path, None)
             .unwrap()
-            .write(ByteStream::from_static(b"truncated"), Some(99), |_, _| {})
+            .write(ByteStream::from_static(b"truncated"), 99, |_, _| {})
             .await;
         assert!(interrupted.is_err());
         assert_eq!(fs::read(&destination).unwrap(), b"prior");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         Download::start(path, None)
             .unwrap()
-            .write(ByteStream::from_static(b"replacement"), Some(11), |_, _| {})
+            .write(ByteStream::from_static(b"replacement"), 11, |_, _| {})
             .await
             .unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"replacement");
@@ -313,16 +308,16 @@ mod tests {
         let first = Download::start("photo.jpg", root).unwrap();
         let second = Download::start("photo.jpg", root).unwrap();
         first
-            .write(ByteStream::from_static(b"first"), None, |_, _| {})
+            .write(ByteStream::from_static(b"first"), 5, |_, _| {})
             .await
             .unwrap();
         second
-            .write(ByteStream::from_static(b"second"), None, |_, _| {})
+            .write(ByteStream::from_static(b"second"), 6, |_, _| {})
             .await
             .unwrap();
         Download::start("photo.jpg", root)
             .unwrap()
-            .write(ByteStream::from_static(b"third"), None, |_, _| {})
+            .write(ByteStream::from_static(b"third"), 5, |_, _| {})
             .await
             .unwrap();
         assert_eq!(fs::read(dir.path().join("photo.jpg")).unwrap(), b"first");
@@ -351,7 +346,7 @@ mod tests {
         let pending = Download::start(target.to_str().unwrap(), None).unwrap();
         fs::write(&target, b"new local file").unwrap();
         let result = pending
-            .write(ByteStream::from_static(b"second"), None, |_, _| {})
+            .write(ByteStream::from_static(b"second"), 6, |_, _| {})
             .await;
         assert!(result.is_err());
         assert_eq!(fs::read(target).unwrap(), b"new local file");
@@ -370,7 +365,7 @@ mod tests {
             }
             fs::write(&target, b"latest draft").unwrap();
             let result = pending
-                .write(ByteStream::from_static(b"remote"), Some(6), |_, _| {})
+                .write(ByteStream::from_static(b"remote"), 6, |_, _| {})
                 .await;
             assert!(result.is_err());
             assert_eq!(fs::read(&target).unwrap(), b"latest draft");
@@ -383,19 +378,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_save_keeps_original_when_length_is_unknown() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("draft.txt");
-        fs::write(&path, b"saved").unwrap();
-        let result = Download::start(path.to_str().unwrap(), None)
-            .unwrap()
-            .write(ByteStream::from_static(b"data"), None, |_, _| {})
-            .await;
-        assert!(result.is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"saved");
-    }
-
-    #[tokio::test]
     async fn case_aliases_follow_the_destination_filesystem() {
         let dir = tempdir().unwrap();
         let uppercase = dir.path().join("PHOTO.JPG");
@@ -404,7 +386,7 @@ mod tests {
         fs::write(&lowercase, b"first").unwrap();
         let aliases = uppercase.exists();
         pending
-            .write(ByteStream::from_static(b"second"), None, |_, _| {})
+            .write(ByteStream::from_static(b"second"), 6, |_, _| {})
             .await
             .unwrap();
         let saved = if aliases {
@@ -430,7 +412,7 @@ mod tests {
         fs::rename(dir.path().join("local"), dir.path().join("original")).unwrap();
         symlink(other.path(), dir.path().join("local")).unwrap();
         pending
-            .write(ByteStream::from_static(b"file"), Some(4), |_, _| {})
+            .write(ByteStream::from_static(b"file"), 4, |_, _| {})
             .await
             .unwrap();
         assert_eq!(fs::read(dir.path().join("original/file")).unwrap(), b"file");
