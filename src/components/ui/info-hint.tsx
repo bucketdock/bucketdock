@@ -38,7 +38,7 @@ const PANEL_WIDTH = 288;
 
 export function InfoHint({ tone = 'info', label, children, className }: Props) {
   const [open, setOpen] = React.useState(false);
-  const [pos, setPos] = React.useState<{ top: number; left: number } | null>(null);
+  const [pos, setPos] = React.useState<React.CSSProperties | null>(null);
   const btnRef = React.useRef<HTMLButtonElement>(null);
   const panelRef = React.useRef<HTMLDivElement>(null);
   const styles = toneStyles[tone];
@@ -52,7 +52,8 @@ export function InfoHint({ tone = 'info', label, children, className }: Props) {
     if (left + PANEL_WIDTH + margin > window.innerWidth) {
       left = Math.max(margin, window.innerWidth - PANEL_WIDTH - margin);
     }
-    setPos({ top: rect.bottom + 6, left });
+    const above = rect.top > window.innerHeight - rect.bottom;
+    setPos(above ? { bottom: window.innerHeight - rect.top + 6, left } : { top: rect.bottom + 6, left });
   }, []);
 
   React.useEffect(() => {
@@ -67,7 +68,7 @@ export function InfoHint({ tone = 'info', label, children, className }: Props) {
       setOpen(false);
     }
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape' || e.key === 'Tab') setOpen(false);
     }
     function onScrollOrResize() { updatePosition(); }
     document.addEventListener('mousedown', onDocClick);
@@ -99,8 +100,9 @@ export function InfoHint({ tone = 'info', label, children, className }: Props) {
           <div
             ref={panelRef}
             role="dialog"
-            style={{ position: 'fixed', top: pos.top, left: pos.left, width: PANEL_WIDTH }}
-            className={`z-[100] rounded-md border shadow-xl p-2.5 pr-6 text-[11px] leading-snug ${styles.panel}`}
+            aria-label={label ?? 'More info'}
+            style={{ position: 'fixed', ...pos, width: PANEL_WIDTH }}
+            className={`z-[100] rounded-md border shadow-xl p-2.5 pr-6 text-[11px] leading-snug wrap-anywhere ${styles.panel}`}
           >
             <button
               type="button"

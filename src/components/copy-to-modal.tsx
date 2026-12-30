@@ -511,11 +511,13 @@ function CopySession({
               <Input
                 autoFocus
                 value={newFolderName}
+                disabled={creatingFolder}
                 onChange={(e) => setNewFolderName(e.target.value)}
                 placeholder="New folder name"
                 className="h-6 text-xs px-2"
                 onKeyDown={(e) => {
                   if (e.key === "Escape") {
+                    e.preventDefault();
                     setShowNewFolderInput(false);
                     setNewFolderName("");
                   }
@@ -533,6 +535,7 @@ function CopySession({
                 type="button"
                 variant="ghost"
                 size="sm"
+                disabled={creatingFolder}
                 onClick={() => {
                   setShowNewFolderInput(false);
                   setNewFolderName("");
@@ -556,8 +559,28 @@ function CopySession({
     <Modal
       open={open}
       onClose={close}
+      busy={creatingFolder}
       title={`${verb} ${keys.length} item${keys.length !== 1 ? "s" : ""} to…`}
-      className="max-w-lg max-h-[calc(100dvh-1.5rem)] overflow-y-auto"
+      className="max-w-lg"
+      footer={
+        <>
+          <Button variant="secondary" disabled={creatingFolder} onClick={close}>Cancel</Button>
+          {conflicts ? (
+            <>
+              <Button variant="secondary" disabled={!canSubmit} onClick={() => handleConfirm("skip")}>Skip</Button>
+              <Button disabled={!canSubmit} onClick={() => handleConfirm("keep")}>Keep both</Button>
+            </>
+          ) : (
+            <Button
+              onClick={() => handleConfirm()}
+              disabled={!canSubmit}
+              data-testid="copy-confirm-button"
+            >
+              {expanding ? "Checking…" : verb}
+            </Button>
+          )}
+        </>
+      }
     >
       <div className="flex flex-col gap-3">
         <p className="text-xs text-neutral-500 dark:text-neutral-400">
@@ -694,23 +717,6 @@ function CopySession({
             <p>Keep both adds a number to each name. Skip leaves these items at the source, including entire folders.</p>
           </div>
         )}
-        <div className="flex justify-end gap-2 mt-2">
-          <Button variant="secondary" onClick={close}>Cancel</Button>
-          {conflicts ? (
-            <>
-              <Button variant="secondary" disabled={!canSubmit} onClick={() => handleConfirm("skip")}>Skip</Button>
-              <Button disabled={!canSubmit} onClick={() => handleConfirm("keep")}>Keep both</Button>
-            </>
-          ) : (
-            <Button
-              onClick={() => handleConfirm()}
-              disabled={!canSubmit}
-              data-testid="copy-confirm-button"
-            >
-              {expanding ? "Checking…" : verb}
-            </Button>
-          )}
-        </div>
       </div>
     </Modal>
   );

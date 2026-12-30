@@ -187,14 +187,28 @@ function ObjectInfo({
       open={open}
       onClose={onClose}
       title={mode === "edit" ? `Edit headers · ${fileName}` : fileName}
-      className="max-w-lg max-h-[85vh] flex flex-col"
+      className="max-w-lg"
+      busy={saving}
+      footer={mode === "edit" ? (
+        <>
+          <Button variant="secondary" onClick={onClose} disabled={saving}>
+            Cancel
+          </Button>
+          <Button onClick={handleSave} disabled={isSaveDisabled || !metadata}>
+            {saving && <Spinner className="w-3.5 h-3.5 mr-1" />}
+            Save
+          </Button>
+        </>
+      ) : (
+        <Button variant="secondary" onClick={onClose}>Close</Button>
+      )}
     >
       {loading || !metadata ? (
         <div className="flex items-center justify-center py-10">
           <Spinner className="w-6 h-6 text-neutral-400" />
         </div>
       ) : (
-        <div className="flex flex-col gap-5 overflow-y-auto">
+        <fieldset className="flex min-w-0 flex-col gap-5" disabled={saving}>
           {/* ── Properties (read-only) ── */}
           <section>
             <h3 className="text-xs font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400 mb-2">
@@ -277,13 +291,6 @@ function ObjectInfo({
                   </dl>
                 )}
               </section>
-
-              {/* ── Actions ── */}
-              <div className="flex justify-end gap-2 pt-1">
-                <Button variant="secondary" onClick={onClose}>
-                  Close
-                </Button>
-              </div>
             </>
           )}
 
@@ -316,10 +323,12 @@ function ObjectInfo({
                       key={label}
                       className="grid grid-cols-[140px_1fr] items-center gap-2"
                     >
-                      <label className="text-sm text-neutral-600 dark:text-neutral-400 truncate">
+                      <label htmlFor={label} className="text-sm text-neutral-600 dark:text-neutral-400 truncate">
                         {label}
                       </label>
                       <Input
+                        id={label}
+                        autoFocus={label === "Content-Type"}
                         value={value}
                         onChange={(e) => setter(e.target.value)}
                         placeholder="—"
@@ -341,10 +350,13 @@ function ObjectInfo({
                   </Button>
                 </div>
                 <div className="flex flex-col gap-2">
-                  {metaRows.map((row) => (
+                  {metaRows.map((row, index) => (
                     <div key={row.id} className="flex flex-col gap-0.5">
                       <div className="flex items-center gap-2">
                         <Input
+                          aria-label={`Metadata key ${index + 1}`}
+                          aria-invalid={!!keyErrors[row.id]}
+                          aria-describedby={keyErrors[row.id] ? `metadata-error-${row.id}` : undefined}
                           value={row.key}
                           onChange={(e) =>
                             updateRow(row.id, "key", e.target.value)
@@ -353,6 +365,7 @@ function ObjectInfo({
                           className="text-sm flex-1"
                         />
                         <Input
+                          aria-label={`Metadata value ${index + 1}`}
                           value={row.value}
                           onChange={(e) =>
                             updateRow(row.id, "value", e.target.value)
@@ -370,7 +383,7 @@ function ObjectInfo({
                         </Button>
                       </div>
                       {keyErrors[row.id] && (
-                        <p className="text-xs text-red-500 pl-1">
+                        <p id={`metadata-error-${row.id}`} className="text-xs text-red-500 pl-1">
                           {keyErrors[row.id]}
                         </p>
                       )}
@@ -383,20 +396,9 @@ function ObjectInfo({
                   )}
                 </div>
               </section>
-
-              {/* ── Actions ── */}
-              <div className="flex justify-end gap-2 pt-1">
-                <Button variant="secondary" onClick={onClose} disabled={saving}>
-                  Cancel
-                </Button>
-                <Button onClick={handleSave} disabled={isSaveDisabled}>
-                  {saving ? <Spinner className="w-3.5 h-3.5 mr-1" /> : null}
-                  Save
-                </Button>
-              </div>
             </>
           )}
-        </div>
+        </fieldset>
       )}
     </Modal>
   );

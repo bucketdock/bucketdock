@@ -69,7 +69,23 @@ export function DeleteObjectsDialog({ connection, bucket, selected, onClose, onC
   );
   const start = page * PAGE_SIZE;
   return (
-    <Modal open onClose={onClose} title={count ? `Delete ${count} object${count === 1 ? "" : "s"}?` : "Review deletion"}>
+    <Modal
+      open
+      onClose={onClose}
+      title={count ? `Delete ${count} object${count === 1 ? "" : "s"}?` : "Review deletion"}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button
+            variant="destructive"
+            disabled={!count}
+            onClick={() => { if (objects?.length) onConfirm(objects.map(({ key, etag }) => ({ key, etag }))); }}
+          >
+            Delete
+          </Button>
+        </>
+      }
+    >
       <div className="space-y-3 text-sm">
         <p className="max-h-14 overflow-auto break-all">
           {connection.name} · <span className="font-mono">{bucket}</span>
@@ -88,7 +104,7 @@ export function DeleteObjectsDialog({ connection, bucket, selected, onClose, onC
               {bytes.toLocaleString()} {bytes === 1 ? "byte" : "bytes"}
               {recursive && " including folder contents and markers"}. BucketDock cannot undo this action.
             </p>
-            <ul className="max-h-[32vh] overflow-y-auto rounded-md border border-black/10 dark:border-white/10 text-xs" key={page}>
+            <ul tabIndex={0} aria-label="Objects to delete" className="max-h-[32vh] overflow-y-auto rounded-md border border-black/10 dark:border-white/10 text-xs" key={page}>
               {objects.slice(start, start + PAGE_SIZE).map(({ key }) => (
                 <li key={key} className="px-2.5 py-1 border-b last:border-b-0 border-black/5 dark:border-white/5 font-mono whitespace-pre-wrap break-all">
                   {key}
@@ -104,16 +120,6 @@ export function DeleteObjectsDialog({ connection, bucket, selected, onClose, onC
             )}
           </>
         )}
-        <div className="flex justify-end gap-2">
-          <Button autoFocus variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button
-            variant="destructive"
-            disabled={!count}
-            onClick={() => { if (objects?.length) onConfirm(objects.map(({ key, etag }) => ({ key, etag }))); }}
-          >
-            Delete
-          </Button>
-        </div>
       </div>
     </Modal>
   );

@@ -713,6 +713,7 @@ describe("ObjectBrowser context menu", () => {
   });
 
   it("pins a missing ETag before Enter or the Rename button can submit", async () => {
+    const user = userEvent.setup();
     listObjectsMock.mockResolvedValueOnce({
       files: [{ key: "missing.csv", size: 31, etag: null }], folders: [],
     });
@@ -723,11 +724,17 @@ describe("ObjectBrowser context menu", () => {
     fireEvent.click(screen.getByText("Rename"));
     const input = screen.getByDisplayValue("missing.csv");
     fireEvent.change(input, { target: { value: "draft.csv" } });
+    expect(screen.getByRole("button", { name: "Verifying…" })).toBeDisabled();
     fireEvent.keyDown(input, { key: "Enter" });
     expect(renameObjectMock).not.toHaveBeenCalled();
+
     await act(async () => finish({ etag: "initial" }));
-    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    listObjectsMock.mockResolvedValueOnce({
+      files: [{ key: "draft.csv", size: 31, etag: "renamed" }], folders: [],
+    });
+    await user.click(screen.getByRole("button", { name: "Rename" }));
     expect(renameObjectMock).toHaveBeenCalledWith("c1", "my-bucket", "missing.csv", "draft.csv", "initial");
+    expect(await screen.findByText("draft.csv")).toBeInTheDocument();
   });
 
   it("keeps the original ETag while a rename dialog is open", async () => {

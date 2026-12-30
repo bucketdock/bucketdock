@@ -24,7 +24,13 @@ export interface ContextMenuProps {
 
 export function ContextMenu({ position, items, onClose }: ContextMenuProps) {
   const ref = React.useRef<HTMLDivElement>(null);
+  const opener = React.useRef<HTMLElement | null>(null);
   const mounted = useHydrated();
+
+  React.useLayoutEffect(() => {
+    const active = document.activeElement;
+    opener.current = position && active instanceof HTMLElement ? active : null;
+  }, [position]);
 
   React.useEffect(() => {
     if (!position) return;
@@ -59,7 +65,13 @@ export function ContextMenu({ position, items, onClose }: ContextMenuProps) {
           key={i}
           type="button"
           disabled={item.disabled}
-          onClick={() => { item.onClick(); onClose(); }}
+          onClick={() => {
+            // A dialog opened from this menu needs a trigger that will
+            // still exist after the menu button unmounts.
+            opener.current?.focus();
+            item.onClick();
+            onClose();
+          }}
           className={cn(
             'w-full flex items-center gap-2.5 px-3 py-1.5 text-sm text-left hover:bg-black/6 dark:hover:bg-white/8 disabled:opacity-40 disabled:cursor-not-allowed transition-colors',
             item.danger && 'text-red-600 dark:text-red-400',

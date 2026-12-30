@@ -34,6 +34,32 @@ beforeEach(() => {
   showError.mockReset();
 });
 
+it("keeps actions outside a long header editor and blocks dismissal while saving", async () => {
+  getMetadata.mockResolvedValueOnce({
+    ...metadata,
+    metadata: Object.fromEntries(Array.from({ length: 10 }, (_, n) => [`field-${n}`, "value"])),
+  });
+  let finish!: () => void;
+  updateMetadata.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+  const onClose = vi.fn();
+  render(
+    <ObjectInfoModal open mode="edit" onClose={onClose} connectionId="c1"
+      bucket="bucket" objectKey={"long-name".repeat(40)} />,
+  );
+  const input = await screen.findByLabelText("Content-Type");
+  expect(input).toHaveFocus();
+  expect(screen.getByLabelText("Metadata key 10")).toHaveValue("field-9");
+  const save = screen.getByRole("button", { name: "Save" });
+  expect(save.closest("footer")?.parentElement).toBe(screen.getByRole("dialog"));
+  fireEvent.click(save);
+  expect(input).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(onClose).not.toHaveBeenCalled();
+  await act(async () => finish());
+  expect(onClose).toHaveBeenCalledOnce();
+});
+
 it("keeps the original snapshot separate and leaves a rejected edit open", async () => {
   getMetadata.mockResolvedValueOnce(metadata);
   updateMetadata.mockRejectedValueOnce(new Error("Object changed"));

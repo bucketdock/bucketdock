@@ -2331,6 +2331,19 @@ export default function ObjectBrowser() {
           open
           onClose={() => setModal(null)}
           title={modal.isFolder ? "Rename or move folder" : "Rename or move"}
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setModal(null)}>
+                Cancel
+              </Button>
+              <Button
+                disabled={checkingRename || !destination || destination === modal.key}
+                onClick={handleRename}
+              >
+                {checkingRename ? "Verifying…" : "Rename"}
+              </Button>
+            </>
+          }
         >
           <div className="flex flex-col gap-4">
             <Input
@@ -2339,7 +2352,6 @@ export default function ObjectBrowser() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") void handleRename();
               }}
-              autoFocus
             />
             {destination && (
               <p className="text-xs max-h-24 overflow-auto break-all">
@@ -2351,35 +2363,18 @@ export default function ObjectBrowser() {
                 ? "All objects under this folder will be copied to the new prefix and the originals deleted. This may take a moment for large folders. Use a slash to move into a subfolder, e.g. archive/2024."
                 : "Use a slash to move the file into a subfolder, e.g. images/photo.jpg."}
             </p>
-            <div className="flex justify-end gap-2">
-              <Button variant="secondary" onClick={() => setModal(null)}>
-                Cancel
-              </Button>
-              <Button
-                disabled={checkingRename || !destination || destination === modal.key}
-                onClick={handleRename}
-              >
-                {checkingRename ? "Verifying…" : "Rename"}
-              </Button>
-            </div>
           </div>
         </Modal>
       )}
 
       {/* ── New Folder Modal ── */}
       {modal?.type === "newFolder" && (
-        <Modal open onClose={() => setModal(null)} title="New Folder">
-          <div className="flex flex-col gap-4">
-            <Input
-              placeholder="Folder name"
-              value={newFolderValue}
-              onChange={(e) => setNewFolderValue(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") handleNewFolder(newFolderValue);
-              }}
-              autoFocus
-            />
-            <div className="flex justify-end gap-2">
+        <Modal
+          open
+          onClose={() => setModal(null)}
+          title="New Folder"
+          footer={
+            <>
               <Button variant="secondary" onClick={() => setModal(null)}>
                 Cancel
               </Button>
@@ -2389,7 +2384,18 @@ export default function ObjectBrowser() {
               >
                 Create
               </Button>
-            </div>
+            </>
+          }
+        >
+          <div className="flex flex-col gap-4">
+            <Input
+              placeholder="Folder name"
+              value={newFolderValue}
+              onChange={(e) => setNewFolderValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleNewFolder(newFolderValue);
+              }}
+            />
           </div>
         </Modal>
       )}
