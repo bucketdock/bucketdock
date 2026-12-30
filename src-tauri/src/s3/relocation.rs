@@ -1,5 +1,5 @@
 //! A move is a fixed list of verified copies, never a request to delete a prefix.
-use super::{fmt_sdk_err, percent_encode_key, ObjectMetadata, S3Client};
+use super::{etag, fmt_sdk_err, percent_encode_key, ObjectMetadata, S3Client};
 use crate::error::{Error, Result};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -118,13 +118,6 @@ fn validate_plan(items: &[ObjectTransfer], same_bucket: bool) -> Result<HashSet<
         ));
     }
     Ok(target_folders)
-}
-
-pub(super) fn etag(value: Option<&str>) -> Result<&str> {
-    value
-        .map(|s| s.trim_matches('"'))
-        .filter(|s| !s.trim().is_empty() && s.trim() != "*" && !s.contains(['"', '\r', '\n']))
-        .ok_or_else(|| Error::S3("Cannot verify the object without an ETag".into()))
 }
 
 fn check_copy(source: &ObjectMetadata, target: &ObjectMetadata, written: &str) -> Result<()> {
@@ -270,7 +263,7 @@ impl S3Client {
         mut progress: impl FnMut(u64) + Send,
     ) -> Result<Option<String>> {
         let expected = etag(entry.source.etag.as_deref())?;
-        let mut body = self
+        let response = self
             .client
             .get_object()
             .bucket(bucket)
@@ -278,8 +271,15 @@ impl S3Client {
             .if_match(format!("\"{expected}\""))
             .send()
             .await
-            .map_err(fmt_sdk_err)?
-            .body;
+            .map_err(fmt_sdk_err)?;
+        // Verify the body itself before writing to the other bucket, even
+        // when a compatible provider ignored the If-Match condition.
+        if etag(response.e_tag())? != expected
+            || response.version_id() != entry.source.version_id.as_deref()
+        {
+            return Err(Error::S3("Source changed during download.".into()));
+        }
+        let mut body = response.body;
         // The guard removes the file even if cancellation drops this future.
         let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
         let mut file = tokio::fs::File::from_std(file);
@@ -313,6 +313,42 @@ impl S3Client {
         Ok(receipt)
     }
 
+    async fn copy_and_verify(
+        &self,
+        bucket: &str,
+        dest: &Self,
+        dest_bucket: &str,
+        entry: &PlannedCopy,
+        mode: TransferMode<'_>,
+        progress: impl FnMut(u64) + Send,
+    ) -> Result<String> {
+        let item = &entry.item;
+        let response_tag = if matches!(mode, TransferMode::Rename) {
+            let tag = etag(entry.source.etag.as_deref())?;
+            self.client
+                .copy_object()
+                .bucket(bucket)
+                .key(&item.dst_key)
+                .copy_source(format!("{bucket}/{}", percent_encode_key(&item.src_key)))
+                .set_website_redirect_location(entry.source.redirect.clone())
+                .copy_source_if_match(format!("\"{tag}\""))
+                .if_none_match("*")
+                .send()
+                .await
+                .map_err(fmt_sdk_err)?
+                .copy_object_result()
+                .and_then(|r| r.e_tag())
+                .map(str::to_owned)
+        } else {
+            self.copy_via_disk(bucket, dest, dest_bucket, entry, progress)
+                .await?
+        };
+        let written = etag(response_tag.as_deref())?.to_owned();
+        let target = dest.get_object_metadata(dest_bucket, &item.dst_key).await?;
+        check_copy(&entry.source, &target, &written)?;
+        Ok(written)
+    }
+
     /// The caller passes a fixed manifest of the selected objects.
     /// No source is eligible for cleanup until all copies in that group verify.
     pub async fn transfer_objects(
@@ -326,11 +362,6 @@ impl S3Client {
         mut progress: impl FnMut(u64, u64) + Send,
     ) -> Result<u64> {
         let target_folders = validate_plan(&items, same_bucket)?;
-        if !matches!(mode, TransferMode::Copy) {
-            for item in &items {
-                etag(item.etag.as_deref())?;
-            }
-        }
         if let TransferMode::Move(stats) = mode {
             stats.planned.store(items.len(), Ordering::Relaxed);
         }
@@ -338,6 +369,9 @@ impl S3Client {
         // carry the full folder manifest, so recheck before the first write.
         // Copies run per file and can legitimately see earlier siblings.
         if !matches!(mode, TransferMode::Copy) {
+            for item in &items {
+                etag(item.etag.as_deref())?;
+            }
             for prefix in target_folders {
                 if dest.folder_exists(dest_bucket, prefix).await? {
                     return Err(Error::Other(format!(
@@ -369,44 +403,19 @@ impl S3Client {
         let mut receipts = Vec::with_capacity(plan.len());
         progress(0, total);
         for entry in &plan {
-            let item = &entry.item;
-            let verified: Result<String> = async {
-                let response_tag = if matches!(mode, TransferMode::Rename) {
-                    let tag = etag(entry.source.etag.as_deref())?;
-                    self.client
-                        .copy_object()
-                        .bucket(bucket)
-                        .key(&item.dst_key)
-                        .copy_source(format!("{bucket}/{}", percent_encode_key(&item.src_key)))
-                        .set_website_redirect_location(entry.source.redirect.clone())
-                        .copy_source_if_match(format!("\"{tag}\""))
-                        .if_none_match("*")
-                        .send()
-                        .await
-                        .map_err(fmt_sdk_err)?
-                        .copy_object_result()
-                        .and_then(|r| r.e_tag())
-                        .map(str::to_owned)
-                } else {
-                    self.copy_via_disk(bucket, dest, dest_bucket, entry, |n| {
-                        progress(loaded + n, total)
-                    })
-                    .await?
-                };
-                let written = etag(response_tag.as_deref())?.to_owned();
-                let target = dest.get_object_metadata(dest_bucket, &item.dst_key).await?;
-                check_copy(&entry.source, &target, &written)?;
-                Ok(written)
-            }
-            .await;
-            let written = verified.map_err(|error| {
-                Error::Other(format!(
-                    "Verified {} of {} copies. All originals retained. Failed at {}: {error}",
-                    receipts.len(),
-                    plan.len(),
-                    item.src_key
-                ))
-            })?;
+            let written = self
+                .copy_and_verify(bucket, dest, dest_bucket, entry, mode, |n| {
+                    progress(loaded + n, total)
+                })
+                .await
+                .map_err(|error| {
+                    Error::Other(format!(
+                        "Verified {} of {} copies. All originals retained. Failed at {}: {error}",
+                        receipts.len(),
+                        plan.len(),
+                        entry.item.src_key
+                    ))
+                })?;
             receipts.push(written);
             if let TransferMode::Move(stats) = mode {
                 stats.verified.store(receipts.len(), Ordering::Relaxed);

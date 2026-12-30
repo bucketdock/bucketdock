@@ -139,6 +139,13 @@ pub struct ListPage {
 // Helpers
 // ---------------------------------------------------------------------------
 
+fn etag(value: Option<&str>) -> Result<&str> {
+    value
+        .map(|s| s.trim_matches('"'))
+        .filter(|s| !s.trim().is_empty() && s.trim() != "*" && !s.contains(['"', '\r', '\n']))
+        .ok_or_else(|| Error::S3("Cannot verify the object without an ETag".into()))
+}
+
 fn aws_timestamp(dt: &aws_smithy_types::DateTime) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp_nanos(dt.as_nanos()).ok()
 }
@@ -333,7 +340,7 @@ impl S3Client {
                 // A chunked response has no length. Use a HEAD only if its
                 // identity matches the exact body we are about to publish.
                 let current = self.get_object_metadata(bucket, key).await?;
-                if relocation::etag(current.etag.as_deref())? != relocation::etag(resp.e_tag())? {
+                if etag(current.etag.as_deref())? != etag(resp.e_tag())? {
                     return Err(Error::S3("Source changed during download.".into()));
                 }
                 current.size as u64

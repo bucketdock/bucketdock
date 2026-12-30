@@ -288,6 +288,7 @@ async fn conditional_delete_failure_reports_partial_cleanup_without_fallback() {
 fn move_steps() -> Vec<Step> {
     let mut get = step("GET /source/old/a", 200, "data");
     get.headers = vec![("if-match", "\"src\"")];
+    get.response.headers_mut().insert("etag", "\"src\"");
     let mut put = step("PUT /dest/new/a", 200, "");
     put.headers = HEADERS.to_vec();
     put.headers.push(("if-none-match", "*"));
@@ -333,6 +334,28 @@ async fn move_preserves_body_and_metadata_and_verifies_destination_receipt() {
         .unwrap();
     assert_eq!(moved, 4);
     s3.assert_finished();
+}
+
+#[tokio::test]
+async fn move_stops_before_upload_if_get_returns_a_different_version() {
+    let mut steps = move_steps();
+    steps.truncate(4);
+    steps[3].response.headers_mut().insert("etag", "\"other\"");
+    let mock = script(steps);
+    let client = mock.client();
+    let result = client
+        .transfer_objects(
+            "source",
+            &client,
+            "dest",
+            vec![move_item()],
+            TransferMode::Move(&super::MoveSummary::default()),
+            false,
+            |_, _| {},
+        )
+        .await;
+    assert!(result.unwrap_err().to_string().contains("Source changed"));
+    mock.assert_finished();
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! A destructive request must carry the identities the user reviewed.
 //! A prefix is never expanded here, including when a key ends in a slash.
-use super::{fmt_sdk_err, relocation::etag, S3Client};
+use super::{etag, fmt_sdk_err, S3Client};
 use crate::error::{Error, Result};
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use serde::Deserialize;
