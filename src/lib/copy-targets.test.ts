@@ -1,12 +1,11 @@
 import { describe, it, expect } from "vitest";
 import {
   endpointIdentity,
-  normalizeDstPrefix,
+  numberedName,
+  targetKey,
   selfCopyReason,
   browseUp,
   enterFolderPrefix,
-  folderRowLabel,
-  browseBreadcrumbs,
   type CopyTarget,
 } from "./copy-targets";
 
@@ -31,14 +30,32 @@ const baseSelf: CopyTarget = {
   dstPrefixRaw: "photos/",
 };
 
-describe("normalizeDstPrefix", () => {
-  it("returns empty string for blank input (root)", () => {
-    expect(normalizeDstPrefix("")).toBe("");
-    expect(normalizeDstPrefix("   ")).toBe("");
+describe("targetKey", () => {
+  const key = "photos/2024/image.jpg";
+  const single = { ...baseSelf, selectedKeys: [key], dstPrefixRaw: " archive/" };
+
+  it("uses the selected item's name and preserves spaces in the destination", () => {
+    expect(targetKey(single, key)).toBe(" archive/image.jpg");
   });
-  it("ensures a trailing slash", () => {
-    expect(normalizeDstPrefix("a/b")).toBe("a/b/");
-    expect(normalizeDstPrefix("a/b/")).toBe("a/b/");
+
+  it("preserves nested paths relative to the current folder for multiple selections", () => {
+    const multiple = { ...single, selectedKeys: [key, "photos/other"] };
+    expect(targetKey(multiple, key)).toBe(" archive/2024/image.jpg");
+  });
+
+  it.each(["photos/", "other/image.jpg"])("rejects a stale selection of %s", (source) => {
+    expect(() => targetKey(single, source)).toThrow(/selection changed/i);
+  });
+});
+
+describe("numberedName", () => {
+  it.each([
+    ["docs/a.txt", "docs/a (2).txt"],
+    ["docs/a.tar.gz", "docs/a.tar (2).gz"],
+    ["docs/.env", "docs/.env (2)"],
+    ["docs/folder.name/", "docs/folder.name (2)/"],
+  ])("numbers only the last segment of %s", (key, expected) => {
+    expect(numberedName(key, 2)).toBe(expected);
   });
 });
 
@@ -131,44 +148,5 @@ describe("enterFolderPrefix", () => {
 
   it("returns empty for empty input", () => {
     expect(enterFolderPrefix("")).toBe("");
-  });
-});
-
-describe("folderRowLabel", () => {
-  it("strips the parent prefix", () => {
-    expect(folderRowLabel("photos/2024/", "photos/")).toBe("2024");
-  });
-
-  it("strips the trailing slash at the root", () => {
-    expect(folderRowLabel("photos/", "")).toBe("photos");
-  });
-
-  it("falls back to the full key when parent does not match", () => {
-    expect(folderRowLabel("alpha/", "beta/")).toBe("alpha");
-  });
-});
-
-describe("browseBreadcrumbs", () => {
-  it("returns just the bucket crumb at the root", () => {
-    expect(browseBreadcrumbs("my-bucket", "")).toEqual([
-      { label: "my-bucket", prefix: "" },
-    ]);
-  });
-
-  it("builds incremental prefixes for each segment", () => {
-    expect(browseBreadcrumbs("my-bucket", "photos/2024/holidays/")).toEqual([
-      { label: "my-bucket", prefix: "" },
-      { label: "photos", prefix: "photos/" },
-      { label: "2024", prefix: "photos/2024/" },
-      { label: "holidays", prefix: "photos/2024/holidays/" },
-    ]);
-  });
-
-  it("tolerates a missing trailing slash", () => {
-    expect(browseBreadcrumbs("b", "a/b")).toEqual([
-      { label: "b", prefix: "" },
-      { label: "a", prefix: "a/" },
-      { label: "b", prefix: "a/b/" },
-    ]);
   });
 });
