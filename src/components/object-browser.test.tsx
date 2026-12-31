@@ -1624,6 +1624,17 @@ describe("ObjectBrowser recursive search", () => {
     fireEvent.keyDown(field, { key: "Enter" });
   }
 
+  it("uses the current scope when Return activates Search with a folder checked", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByLabelText("Select photos"));
+    screen.getByRole("button", { name: "Search" }).focus();
+    await user.keyboard("{Enter}");
+    expect(useAppStore.getState().prefix).toBe("");
+    expect(screen.getByLabelText("Search files")).toHaveFocus();
+    expect(searchObjectsMock).not.toHaveBeenCalled();
+  });
+
   it("keeps filtering local and restores expanded rows and the filter on Escape", async () => {
     render(<ObjectBrowser />);
     fireEvent.click(await screen.findByTestId("disclosure-photos/"));
@@ -1704,6 +1715,7 @@ describe("ObjectBrowser recursive search", () => {
     expect(searchObjectsMock).toHaveBeenCalledTimes(2);
     screen.getByRole("button", { name: "Cancel" }).focus();
     await user.keyboard("{Enter}");
+    expect(screen.getByLabelText("Search files")).toHaveFocus();
     await act(async () => finish(page(["late.txt"], "wrong")));
     expect(searchObjectsMock).toHaveBeenCalledTimes(2);
     expect(screen.queryByText("late.txt")).not.toBeInTheDocument();
@@ -1712,6 +1724,23 @@ describe("ObjectBrowser recursive search", () => {
     expect(await screen.findByLabelText("Select two.txt")).not.toBeChecked();
     expect(screen.getByLabelText("Select one.txt")).toBeChecked();
     expect(searchObjectsMock).toHaveBeenLastCalledWith("c1", "my-bucket", "", ".txt", "next");
+    await user.keyboard("{Escape}");
+    expect(screen.getByLabelText("Filter")).toHaveFocus();
+  });
+
+  it("dismisses a result menu before Escape exits search", async () => {
+    searchObjectsMock.mockResolvedValueOnce(page(["2025/cat.jpg"]));
+    render(<ObjectBrowser />);
+    submit("cat");
+    fireEvent.contextMenu(await screen.findByText("cat.jpg"));
+    const field = screen.getByLabelText("Search files");
+    expect(field).toHaveFocus();
+    expect(screen.getByText("Open containing folder")).toBeVisible();
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByText("Open containing folder")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Search files")).toHaveValue("cat");
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.getByLabelText("Filter")).toHaveFocus();
   });
 
   it("sorts by filename and limits bulk delete to the matches selected before more arrive", async () => {

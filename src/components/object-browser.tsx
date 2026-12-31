@@ -466,6 +466,8 @@ export default function ObjectBrowser() {
   function handleSearchProgress() {
     if (search?.status === "running") bucketSearch.cancel();
     else void bucketSearch.resume();
+    // The progress button can disappear when a page finishes.
+    searchInput.current?.focus();
   }
 
   function closeSearch() {
@@ -757,6 +759,7 @@ export default function ObjectBrowser() {
     if (e.nativeEvent.isComposing || modal || infoKey || editHeadersKey || previewKey ||
         target.closest('[role="dialog"]')) return;
     if (e.key === "Escape" && search) {
+      if (contextMenu || e.currentTarget.querySelector('[role="menu"]')) return;
       e.preventDefault();
       closeSearch();
       return;
@@ -767,7 +770,7 @@ export default function ObjectBrowser() {
       e.preventDefault();
       if (selection.size > 0)
         reviewDelete(selectedKeys);
-    } else if (e.key === "Enter" && selection.size === 1) {
+    } else if (e.key === "Enter" && selection.size === 1 && !target.closest("button")) {
       const key = selectedKeys[0];
       if (isFolderKey(key)) navigateInto(key.slice(prefix.length));
     } else if ((e.metaKey || e.ctrlKey) && e.key === "a") {
