@@ -783,6 +783,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn startup_rejects_truncated_settings_and_recovers_after_repair() {
+        use crate::state::AppState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let saved = store.save(None, input("aws")).unwrap();
+        let original = std::fs::read(&store.path).unwrap();
+
+        std::fs::write(&store.path, "[").unwrap();
+        let (state, _) = AppState::from_connections(store.load());
+        assert!(state.list_connections().await.is_err());
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), "[");
+
+        std::fs::write(&store.path, original).unwrap();
+        let (reopened, _) = AppState::from_connections(store.load());
+        let list = reopened.list_connections().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, saved.id);
+    }
+
     #[cfg(unix)]
     #[test]
     fn missing_link_target_is_preserved_when_adding_a_profile() {

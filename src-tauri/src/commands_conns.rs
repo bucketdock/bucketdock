@@ -7,8 +7,7 @@ use crate::state::AppState;
 
 #[tauri::command]
 pub async fn list_connections(state: State<'_, AppState>) -> Result<Vec<Connection>> {
-    let guard = state.connections.lock().await;
-    Ok(guard.values().map(|c| c.as_ref().clone()).collect())
+    state.list_connections().await
 }
 
 #[tauri::command]
@@ -110,8 +109,6 @@ pub async fn test_connection(
 mod tests {
     use super::*;
     use crate::error::Error;
-    use std::collections::HashMap;
-    use tokio::sync::Mutex;
 
     #[tokio::test]
     async fn test_draft_reuses_only_the_secret_without_mutating_the_profile() {
@@ -125,11 +122,7 @@ mod tests {
             secret_access_key: "stored".into(),
             bucket_filter: None,
         };
-        let state = AppState {
-            connections: Mutex::new(HashMap::from([(saved.id.clone(), saved.into())])),
-            transfers: Mutex::default(),
-            pending_moves: Default::default(),
-        };
+        let (state, _) = AppState::from_connections(Ok((vec![saved], None)));
         let mut input = ConnectionInput {
             name: "Draft".into(),
             provider: "custom".into(),

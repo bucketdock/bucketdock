@@ -73,8 +73,9 @@ describe("AppShell onboarding", () => {
     render(<AppShell />);
     const main = within(screen.getByRole("main"));
     expect(main.getByText("Loading connections…")).toBeVisible();
-    expect(main.queryByRole("button", { name: "Add Connection" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /add connection/i })).toBeNull();
     expect(await main.findByText("Select a connection")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Add connection" })).toBeEnabled();
   });
 
   it("collapses transfer history when deleting the last connection reveals onboarding", async () => {
@@ -103,13 +104,22 @@ describe("AppShell onboarding", () => {
     expect(screen.getByText("photo.jpg")).toBeVisible();
   });
 
-  it("does not mistake a failed connection load for a first launch", async () => {
+  it("shows recovery steps instead of onboarding and preserves the last location on load failure", async () => {
+    const location = { selectedConnectionId: saved.id, selectedBucket: "photos", prefix: "2025/" };
+    useAppStore.setState(location);
     vi.mocked(isTauri).mockReturnValue(true);
-    vi.mocked(listConnections).mockRejectedValue(new Error("Unavailable"));
+    vi.mocked(listConnections).mockRejectedValue(new Error("Could not load connections.json"));
     render(<AppShell />);
-    expect(await screen.findByText("Couldn’t load connections")).toBeVisible();
-    const main = within(screen.getByRole("main"));
-    expect(main.queryByRole("button", { name: "Add Connection" })).toBeNull();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn’t load connections");
+    expect(alert).toHaveTextContent(/connections\.json.*quit and reopen BucketDock/);
+    expect(alert).toHaveTextContent("~/Library/Application Support/BucketDock");
+    expect(screen.queryByRole("button", { name: /add connection/i })).toBeNull();
+    expect(screen.queryByText("Connect your storage")).toBeNull();
+    expect(useAppStore.getState()).toMatchObject(location);
+    const stored = JSON.parse(localStorage.getItem("bucketdock-app-store") ?? "{}");
+    expect(stored.state).toEqual(location);
   });
 });
 

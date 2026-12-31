@@ -30,6 +30,24 @@ function readSidebarWidth(): number {
 }
 
 export default function AppShell() {
+  return (
+    <div className="flex flex-col h-full bg-[var(--background)]">
+      {/* Keep the macOS window draggable even when connections fail to load. */}
+      <div
+        data-tauri-drag-region
+        className="titlebar-drag relative flex items-center justify-center shrink-0 h-12 select-none border-b border-black/5 dark:border-white/5"
+      >
+        <span className="no-drag text-[13px] font-semibold text-neutral-600 dark:text-neutral-300 select-none tracking-tight">
+          BucketDock
+        </span>
+      </div>
+
+      <AppContent />
+    </div>
+  );
+}
+
+function AppContent() {
   const setConnections = useAppStore((s) => s.setConnections);
   const hasConnections = useAppStore((s) => s.connections.length > 0);
   const [loadState, setLoadState] = React.useState<"loading" | "ready" | "failed">("loading");
@@ -82,13 +100,32 @@ export default function AppShell() {
     };
   }, [dragging, sidebarWidth]);
 
+  if (loadState === "failed") {
+    return (
+      <main className="flex-1">
+        <div role="alert" className="h-full">
+          <EmptyState
+            className="h-full"
+            title="Couldn’t load connections"
+            description={
+              <>
+                Check connections.json and its permissions in
+                <code className="block my-2">~/Library/Application Support/BucketDock</code>
+                Then quit and reopen BucketDock.
+              </>
+            }
+          />
+        </div>
+      </main>
+    );
+  }
+
+  const loading = !hydrated || (isTauri() && loadState === "loading");
   let content;
-  if (hasConnections) {
-    content = <ObjectBrowser />;
-  } else if (!hydrated || (isTauri() && loadState === "loading")) {
+  if (loading) {
     content = <EmptyState className="h-full" title="Loading connections…" />;
-  } else if (loadState === "failed") {
-    content = <EmptyState className="h-full" title="Couldn’t load connections" />;
+  } else if (hasConnections) {
+    content = <ObjectBrowser />;
   } else {
     content = (
       <EmptyState
@@ -107,23 +144,7 @@ export default function AppShell() {
   }
 
   return (
-    <div className="flex flex-col h-full bg-[var(--background)]">
-      {/* Titlebar — provides the macOS traffic-light gutter and is the
-          draggable region for moving the window. We use both `titlebar-drag`
-          (CSS `-webkit-app-region: drag`, required for the macos-private-api
-          Overlay style) and `data-tauri-drag-region` so non-macOS platforms
-          can still drag the window. The bar is intentionally tall (h-12)
-          so the macOS traffic-light buttons sit comfortably and the title
-          is vertically centered with them. */}
-      <div
-        data-tauri-drag-region
-        className="titlebar-drag relative flex items-center justify-center shrink-0 h-12 select-none border-b border-black/5 dark:border-white/5"
-      >
-        <span className="no-drag text-[13px] font-semibold text-neutral-600 dark:text-neutral-300 select-none tracking-tight">
-          BucketDock
-        </span>
-      </div>
-
+    <>
       {/* Main pane */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Sidebar */}
@@ -132,7 +153,7 @@ export default function AppShell() {
           className="shrink-0 flex flex-col bg-white/60 dark:bg-neutral-900/60 backdrop-blur-xl border-r border-black/10 dark:border-white/10 overflow-y-auto"
         >
           <div data-slot="connections-sidebar">
-            <ConnectionsSidebar onAddConnection={openAddConnection} />
+            {!loading && <ConnectionsSidebar onAddConnection={openAddConnection} />}
           </div>
         </aside>
 
@@ -167,6 +188,6 @@ export default function AppShell() {
       </div>
       <TransferQueue />
       <ConnectionFormModal open={addOpen} onClose={() => setAddOpen(false)} />
-    </div>
+    </>
   );
 }

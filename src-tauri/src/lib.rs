@@ -33,6 +33,7 @@ pub fn run() {
         )?;
       }
       let (state, credential_warning) = state::AppState::new();
+      let connections_loaded = state.connections_loaded;
       app.manage(state);
       if let Some(message) = credential_warning {
           use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -71,6 +72,7 @@ pub fn run() {
       // File submenu — emits "menu://action" with payload describing the action.
       let file_submenu = SubmenuBuilder::new(app_handle, "File")
           .item(&MenuItemBuilder::with_id("file:new_connection", "New Connection…")
+              .enabled(connections_loaded)
               .accelerator("CmdOrCtrl+N")
               .build(app_handle)?)
           .separator()
