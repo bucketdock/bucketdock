@@ -186,6 +186,7 @@ pub fn run() {
       commands_conns::test_connection,
       commands_s3::list_buckets,
       commands_s3::list_objects,
+      commands_s3::search_objects,
       commands_s3::create_folder,
       commands_s3::rename_object,
       commands_s3::get_presigned_url,

@@ -168,6 +168,15 @@ describe("delete / mutate commands target the correct backend", () => {
     });
   });
 
+  it("keeps the search scope, query and opaque cursor separate", async () => {
+    const page = { files: [], scanned: 1000, next_continuation_token: "more==" };
+    invokeMock.mockResolvedValueOnce(page);
+    await expect(tauri.searchObjects("c", "b", "p/", "a+b/", "abc/xyz+=")).resolves.toEqual(page);
+    expect(invokeMock).toHaveBeenLastCalledWith("search_objects", {
+      connectionId: "c", bucket: "b", prefix: "p/", query: "a+b/", continuationToken: "abc/xyz+=",
+    });
+  });
+
   it("getPresignedUrl defaults expiresSecs to 3600", async () => {
     await tauri.getPresignedUrl("c", "b", "k");
     expect(invokeMock).toHaveBeenLastCalledWith("get_presigned_url", {

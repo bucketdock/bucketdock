@@ -18,6 +18,7 @@ mod previews;
 #[derive(Debug)]
 struct Step {
     route: &'static str,
+    absent_query_params: &'static [&'static str],
     headers: Vec<(&'static str, &'static str)>,
     pause: Option<tokio::sync::oneshot::Sender<()>>,
     resume: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -29,6 +30,7 @@ struct Step {
 fn step(route: &'static str, status: u16, body: &'static str) -> Step {
     Step {
         route,
+        absent_query_params: &[],
         headers: Vec::new(),
         pause: None,
         resume: None,
@@ -68,6 +70,9 @@ impl HttpConnector for Script {
                 .any(|q| q == query));
         } else {
             assert_eq!(route, next.route);
+        }
+        for &name in next.absent_query_params {
+            assert!(!url.query_pairs().any(|(param, _)| param == name), "{name}");
         }
         for (name, expected) in next.headers {
             assert_eq!(

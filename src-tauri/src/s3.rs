@@ -144,6 +144,13 @@ pub struct ListPage {
     pub next_continuation_token: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct SearchPage {
+    pub files: Vec<ObjectInfo>,
+    pub scanned: usize,
+    pub next_continuation_token: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -476,33 +483,73 @@ impl S3Client {
     }
 
     // -----------------------------------------------------------------------
-    // Bulk listing (no delimiter)
+    // Recursive listing (no delimiter)
     // -----------------------------------------------------------------------
+
+    async fn list_key_page(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<String>,
+    ) -> Result<(Vec<ObjectInfo>, Option<String>)> {
+        let resp = self
+            .client
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(prefix)
+            .set_continuation_token(continuation_token.clone())
+            .send()
+            .await
+            .map_err(fmt_sdk_err)?;
+        let next = next_listing_token(&resp, continuation_token.as_deref())?;
+        let files = resp
+            .contents()
+            .iter()
+            .map(|obj| ObjectInfo::from_listing(obj, prefix))
+            .collect::<Result<_>>()?;
+        Ok((files, next))
+    }
+
+    /// Return one page even when nothing matched, so the browser can show
+    /// progress and stop before issuing another LIST request.
+    pub async fn search_objects(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        query: &str,
+        continuation_token: Option<String>,
+    ) -> Result<SearchPage> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Err(Error::Other("Enter a search term.".into()));
+        }
+        let (mut files, next_continuation_token) = self
+            .list_key_page(bucket, prefix, continuation_token)
+            .await?;
+        let scanned = files.len();
+        files.retain(|file| {
+            !file.key.ends_with('/') && file.key[prefix.len()..].to_lowercase().contains(&query)
+        });
+        Ok(SearchPage {
+            files,
+            scanned,
+            next_continuation_token,
+        })
+    }
 
     pub async fn list_all_keys(&self, bucket: &str, prefix: &str) -> Result<Vec<ObjectInfo>> {
         let mut all = Vec::new();
         let mut continuation_token = None;
         let mut seen = std::collections::HashSet::new();
         loop {
-            let resp = self
-                .client
-                .list_objects_v2()
-                .bucket(bucket)
-                .prefix(prefix)
-                .set_continuation_token(continuation_token)
-                .send()
-                .await
-                .map_err(fmt_sdk_err)?;
-
-            for obj in resp.contents() {
-                all.push(ObjectInfo::from_listing(obj, prefix)?);
-            }
+            let (page, next) = self
+                .list_key_page(bucket, prefix, continuation_token)
+                .await?;
+            all.extend(page);
 
             // Recursive operations run unattended, so stop even for a cycle
             // of multiple distinct cursors. Never return a partial manifest.
-            let Some(next) = next_listing_token(&resp, resp.continuation_token())? else {
-                break;
-            };
+            let Some(next) = next else { break };
             if !seen.insert(next.clone()) {
                 return Err(Error::S3(
                     "Repeated continuation token in folder listing".into(),

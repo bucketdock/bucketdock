@@ -43,6 +43,12 @@ export interface ListPage {
   next_continuation_token: string | null;
 }
 
+export interface SearchPage {
+  files: ObjectInfo[];
+  scanned: number;
+  next_continuation_token: string | null;
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 export function isTauri(): boolean {
@@ -120,6 +126,16 @@ export function listObjects(
     prefix,
     continuationToken: continuationToken ?? null,
   });
+}
+
+export function searchObjects(
+  connectionId: string,
+  bucket: string,
+  prefix: string,
+  query: string,
+  continuationToken: string | null,
+): Promise<SearchPage> {
+  return call("search_objects", { connectionId, bucket, prefix, query, continuationToken });
 }
 
 export function createFolder(

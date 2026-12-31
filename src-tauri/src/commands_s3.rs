@@ -1,7 +1,10 @@
 use tauri::State;
 
 use crate::error::{Error, Result};
-use crate::s3::{BucketInfo, ConnectionLike, ListPage, ObjectInfo, ObjectMetadata, ObjectPreview, S3Client};
+use crate::s3::{
+    BucketInfo, ConnectionLike, ListPage, ObjectInfo, ObjectMetadata, ObjectPreview, S3Client,
+    SearchPage,
+};
 use crate::state::AppState;
 
 fn explicit_buckets_from_filter(filter: Option<&str>) -> Option<Vec<BucketInfo>> {
@@ -52,6 +55,22 @@ pub async fn list_objects(
     let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
     client
         .list_objects(&bucket, &prefix, continuation_token)
+        .await
+}
+
+#[tauri::command]
+pub async fn search_objects(
+    connection_id: String,
+    bucket: String,
+    prefix: String,
+    query: String,
+    continuation_token: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SearchPage> {
+    let conn = state.get_connection(&connection_id).await?;
+    let client = S3Client::from_connection(&ConnectionLike::from(&conn)).await?;
+    client
+        .search_objects(&bucket, &prefix, &query, continuation_token)
         .await
 }
 
