@@ -76,6 +76,7 @@ export function OverflowToolbar({
   );
   const [menuOpen, setMenuOpen] = React.useState(false);
   const menuRef = React.useRef<HTMLDivElement>(null);
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
 
   // Items that would never appear in the overflow menu (no `menu` provided)
   // are pinned to the right of the toolbar and always rendered.
@@ -175,7 +176,9 @@ export function OverflowToolbar({
       if (!menuRef.current?.contains(e.target as Node)) setMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMenuOpen(false);
+      if (e.key !== "Escape") return;
+      if (menuRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
+      setMenuOpen(false);
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -224,6 +227,7 @@ export function OverflowToolbar({
               variant="ghost"
               size="icon"
               onClick={() => setMenuOpen((v) => !v)}
+              ref={triggerRef}
               aria-label="More actions"
               title="More actions"
               data-testid="overflow-menu-trigger"
@@ -243,6 +247,8 @@ export function OverflowToolbar({
                     role="menuitem"
                     disabled={it.menu?.disabled}
                     onClick={() => {
+                      // A dialog needs a focus target that survives closing the menu.
+                      triggerRef.current?.focus();
                       setMenuOpen(false);
                       it.menu?.onClick();
                     }}

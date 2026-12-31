@@ -969,6 +969,43 @@ function mockPaneWidth(pixels: number) {
 }
 
 describe("ObjectBrowser header bulk actions", () => {
+  it("shows Download and Copy to inline for a selection in a wide pane", async () => {
+    mockPaneWidth(926);
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+
+    await screen.findByText("report.pdf");
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy to…" })).toBeNull();
+
+    await user.click(screen.getByLabelText("Select report.pdf"));
+    await user.click(screen.getByRole("button", { name: "Download" }));
+    await waitFor(() => expect(dialogSaveMock).toHaveBeenCalledWith({ defaultPath: "report.pdf" }));
+
+    await user.click(screen.getByLabelText("Select photos"));
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    expect(screen.queryByRole("menuitem", { name: "Download" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Copy to…" })).toBeNull();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Copy to…" }));
+    expect(await screen.findByRole("dialog", { name: "Copy 2 items to…" })).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: "Copy to…" })).toHaveFocus();
+  });
+
+  it("prioritizes Download when only one selection action fits", async () => {
+    mockPaneWidth(840);
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    await user.click(await screen.findByLabelText("Select report.pdf"));
+
+    expect(screen.getByRole("button", { name: "Download" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Copy to…" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    expect(screen.getByRole("menuitem", { name: "Copy to…" })).toBeEnabled();
+    expect(screen.queryByRole("menuitem", { name: "Download" })).toBeNull();
+  });
+
   it("shows selection actions disabled in the three-dots menu when nothing is selected", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
@@ -1012,7 +1049,8 @@ describe("ObjectBrowser header bulk actions", () => {
     expect(folderSizeIdx).toBe(downloadIdx + 1);
   });
 
-  it("exposes bulk copy and move actions in the header for multi-selection", async () => {
+  it("keeps all bulk actions in More actions in a narrow pane", async () => {
+    mockPaneWidth(626);
     const user = userEvent.setup();
     render(<ObjectBrowser />);
 
@@ -1020,15 +1058,23 @@ describe("ObjectBrowser header bulk actions", () => {
     await user.click(screen.getByLabelText("Select report.pdf"));
     await user.click(screen.getByLabelText("Select photos"));
 
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy to…" })).toBeNull();
     await user.click(screen.getByTestId("overflow-menu-trigger"));
     const menu = await screen.findByTestId("overflow-menu");
 
+    expect(within(menu).getByRole("menuitem", { name: "Download" })).toBeEnabled();
     expect(
       within(menu).getByRole("menuitem", { name: "Copy to…" }),
     ).toBeEnabled();
     expect(
       within(menu).getByRole("menuitem", { name: "Move to…" }),
     ).toBeEnabled();
+    await user.click(within(menu).getByRole("menuitem", { name: "Copy to…" }));
+    expect(await screen.findByRole("dialog", { name: "Copy 2 items to…" })).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: "More actions" })).toHaveFocus();
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("2 selected");
   });
 
   it("deletes all selected rows with the bulk selection delete flow", async () => {

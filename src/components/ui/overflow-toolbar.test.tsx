@@ -150,6 +150,20 @@ describe("OverflowToolbar", () => {
     const menu = await screen.findByTestId("overflow-menu");
     await user.click(within(menu).getByRole("menuitem", { name: "Item C" }));
     expect(onClickC).toHaveBeenCalledTimes(1);
+    expect(trigger).toHaveFocus();
+  });
+
+  it("returns focus to More actions when Escape dismisses a focused menu item", async () => {
+    containerWidth = 100;
+    const user = userEvent.setup();
+    render(<OverflowToolbar items={makeItems()} />);
+    const trigger = screen.getByRole("button", { name: "More actions" });
+    await user.click(trigger);
+    await user.tab();
+    expect(screen.getByRole("menuitem", { name: "Item A" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(trigger).toHaveFocus();
   });
 
   it("shows alwaysVisible menu items in the overflow menu even when inline space is sufficient", async () => {

@@ -313,7 +313,7 @@ export default function ObjectBrowser() {
   const [sortKey, setSortKey] = React.useState<SortKey>("name");
   const [sortDir, setSortDir] = React.useState<SortDir>("asc");
   const {
-    measurePane, columns, columnWidths, resizeColumn, showType, showStorage, showModified,
+    measurePane, paneWidth, columns, columnWidths, resizeColumn, showType, showStorage, showModified,
   } = useObjectColumns();
   const { typeLabel, invalidate: invalidateTypes } = useVisibleTypes(
     containerRef, connId, bucket, fileGroups, filter, isCurrentLocation, showType || sortKey === "type",
@@ -1141,10 +1141,6 @@ export default function ObjectBrowser() {
     return items;
   };
 
-  // ── Header download handler ────────────────────────────────────────────────
-
-  const handleHeaderDownload = () => void handleDownload(selectedKeys);
-
   // ── Early returns for empty states ─────────────────────────────────────────
 
   if (!connId || !connection) {
@@ -1510,11 +1506,13 @@ export default function ObjectBrowser() {
   }
 
   // ── Toolbar items ──────────────────────────────────────────────────────────
-  // Defined declaratively so the OverflowToolbar can promote any of them
-  // into the "…" overflow menu when the window is narrow. `priority`
-  // controls drop order: lower = collapses first. The Filter input, the
-  // primary Upload action, the selection-count badge and Refresh live
-  // outside the OverflowToolbar entirely so they always stay visible.
+  // Keep the search and upload controls in place. Allow about 100px per
+  // selection action, moving Copy to the menu first as the pane narrows.
+  const showDownload = hasSelection && paneWidth >= 800;
+  const showCopy = hasSelection && paneWidth >= 900;
+  const handleHeaderDownload = () => void handleDownload(selectedKeys);
+  const handleHeaderCopy = () =>
+    setModal({ type: "copyTo", keys: selectedKeys, mode: "copy" });
   const singleSelectedKey = selection.size === 1 ? selectedKeys[0] : null;
   const toolbarItems: OverflowItem[] = [];
   if (hasSelection && selection.size === 1 && singleSelectedIsFile) {
@@ -1538,24 +1536,19 @@ export default function ObjectBrowser() {
       },
     });
   }
-  toolbarItems.push({
-    key: "download",
-    priority: 50,
-    render: () =>
-      hasSelection ? (
-        <Button variant="ghost" size="sm" onClick={handleHeaderDownload}>
-          <Download className="w-3.5 h-3.5" />
-          Download
-        </Button>
-      ) : null,
-    menu: {
-      label: "Download",
-      icon: <Download className="w-3.5 h-3.5" />,
-      alwaysVisible: true,
-      disabled: !hasSelection,
-      onClick: handleHeaderDownload,
-    },
-  });
+  if (!showDownload) {
+    toolbarItems.push({
+      key: "download",
+      render: () => null,
+      menu: {
+        label: "Download",
+        icon: <Download className="w-3.5 h-3.5" />,
+        alwaysVisible: true,
+        disabled: !hasSelection,
+        onClick: handleHeaderDownload,
+      },
+    });
+  }
   toolbarItems.push({
     key: "folder-size",
     priority: 65,
@@ -1576,32 +1569,19 @@ export default function ObjectBrowser() {
       },
     },
   });
-  toolbarItems.push({
-    key: "copy",
-    priority: 40,
-    render: () =>
-      hasSelection ? (
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() =>
-            setModal({ type: "copyTo", keys: selectedKeys, mode: "copy" })
-          }
-          title="Copy to another bucket"
-        >
-          <ArrowRightLeft className="w-3.5 h-3.5" />
-          Copy to…
-        </Button>
-      ) : null,
-    menu: {
-      label: "Copy to…",
-      icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
-      alwaysVisible: true,
-      disabled: !hasSelection,
-      onClick: () =>
-        setModal({ type: "copyTo", keys: selectedKeys, mode: "copy" }),
-    },
-  });
+  if (!showCopy) {
+    toolbarItems.push({
+      key: "copy",
+      render: () => null,
+      menu: {
+        label: "Copy to…",
+        icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
+        alwaysVisible: true,
+        disabled: !hasSelection,
+        onClick: handleHeaderCopy,
+      },
+    });
+  }
   toolbarItems.push({
     key: "move",
     priority: 35,
@@ -1779,6 +1759,18 @@ export default function ObjectBrowser() {
             >
               {selection.size} selected
             </span>
+          )}
+          {showDownload && (
+            <Button variant="ghost" size="sm" className="shrink-0" onClick={handleHeaderDownload}>
+              <Download className="size-3.5" />
+              Download
+            </Button>
+          )}
+          {showCopy && (
+            <Button variant="ghost" size="sm" className="shrink-0" onClick={handleHeaderCopy}>
+              <ArrowRightLeft className="size-3.5" />
+              Copy to…
+            </Button>
           )}
         </div>
 
