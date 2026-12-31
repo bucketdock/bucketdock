@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.21](https://github.com/bucketdock/bucketdock/compare/v0.1.20...v0.1.21) (2026-12-31)
+
+
+### Features
+
+* add paginated recursive S3 search under the current prefix ([47eb387](https://github.com/bucketdock/bucketdock/commit/47eb38785b61e904adac3ad9c53de1683a0ff886))
+* search file names and paths with progress, cancellation and retry ([b27f195](https://github.com/bucketdock/bucketdock/commit/b27f19561bbefb45b824167082c0c8c65ad58a6b))
+
+
+### Bug Fixes
+
+* clear stale search results and selections after transfers and renames ([e6c6f78](https://github.com/bucketdock/bucketdock/commit/e6c6f787524380f624e5bd07c3b3deb5cf115100))
+* preserve keyboard focus and search scope when using Return and Escape ([7587db5](https://github.com/bucketdock/bucketdock/commit/7587db5750f06ee59c6663ca33ce87867f52c72e))
+
 ## [0.1.20](https://github.com/bucketdock/bucketdock/compare/v0.1.19...v0.1.20) (2026-12-30)
 
 
