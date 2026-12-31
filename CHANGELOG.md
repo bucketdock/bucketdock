@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.22](https://github.com/bucketdock/bucketdock/compare/v0.1.21...v0.1.22) (2026-12-31)
+
+
+### Features
+
+* copy full object keys to the clipboard ([ddc9d13](https://github.com/bucketdock/bucketdock/commit/ddc9d139e3a0f22d8c88ad7a3732e4719d551486))
+* copy S3 URIs to the clipboard ([a43c5c1](https://github.com/bucketdock/bucketdock/commit/a43c5c108f733db74c0395e5de4ea51fdf7c0fd9))
+* reveal completed downloads in Finder ([0482733](https://github.com/bucketdock/bucketdock/commit/0482733d103f686daceddb33cc5dc050eca4a795))
+* show Add Connection when no connections are saved ([cad63d2](https://github.com/bucketdock/bucketdock/commit/cad63d23bfa6e2e4d8201e9921485fc28d280f4a))
+
+
+### Bug Fixes
+
+* keep dialog actions visible at the minimum window size ([7231d8c](https://github.com/bucketdock/bucketdock/commit/7231d8c397fd08ecc6447aee6b6fd051ffc031aa))
+* keep saved connections usable when local storage is unavailable ([cc95900](https://github.com/bucketdock/bucketdock/commit/cc9590020bffbbd24e4c16cf74c3c8436cb57f0b))
+* skip onboarding when connections.json cannot be read ([80f27c7](https://github.com/bucketdock/bucketdock/commit/80f27c7091c8742dbbacebb59984fef3ad23c38f))
+
 ## [0.1.21](https://github.com/bucketdock/bucketdock/compare/v0.1.20...v0.1.21) (2026-12-31)
 
 
