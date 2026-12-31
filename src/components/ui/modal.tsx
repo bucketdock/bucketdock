@@ -78,7 +78,7 @@ export function Modal({ open, onClose, title, children, footer, busy, className 
         aria-modal="true"
         aria-labelledby={titleId}
         className={cn(
-          'relative z-10 flex flex-col w-full max-w-md max-h-[calc(100dvh-2rem)] rounded-2xl bg-white/95 dark:bg-neutral-900/95 backdrop-blur-xl shadow-2xl border border-black/10 dark:border-white/10 overflow-hidden',
+          'relative z-10 flex flex-col w-full max-w-md max-h-full rounded-2xl bg-white/95 dark:bg-neutral-900/95 backdrop-blur-xl shadow-2xl border border-black/10 dark:border-white/10 overflow-hidden',
           className,
         )}
       >

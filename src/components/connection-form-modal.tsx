@@ -36,7 +36,7 @@ function parseR2Account(endpoint: string) {
   return { id: match?.[1] ?? "", jurisdiction: match?.[2] ?? "" };
 }
 
-function TestResult({ result }: { result: ConnectionTest | string }) {
+function ConnectionResult({ result }: { result: ConnectionTest | string }) {
   const panel = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => { panel.current?.focus(); }, []);
 
@@ -85,7 +85,7 @@ function ConnectionForm({ open, onClose, initial }: Props) {
   const [bucketFilter, setBucketFilter] = React.useState(initial?.bucket_filter ?? "");
 
   const [pending, setPending] = React.useState<"save" | "test" | null>(null);
-  const [testResult, setTestResult] = React.useState<ConnectionTest | string | null>(null);
+  const [result, setResult] = React.useState<ConnectionTest | string | null>(null);
   const busy = pending !== null;
 
   function changeProvider(next: Provider) {
@@ -125,12 +125,12 @@ function ConnectionForm({ open, onClose, initial }: Props) {
 
   async function handleTest() {
     if (!isValid || busy) return;
-    setTestResult(null);
+    setResult(null);
     setPending("test");
     try {
-      setTestResult(await testConnection(draft, initial?.id));
+      setResult(await testConnection(draft, initial?.id));
     } catch (err: unknown) {
-      setTestResult(`Test failed · ${friendlyConnectionError(err, errorContext)}`);
+      setResult(`Test failed · ${friendlyConnectionError(err, errorContext)}`);
     } finally {
       setPending(null);
     }
@@ -138,6 +138,7 @@ function ConnectionForm({ open, onClose, initial }: Props) {
 
   async function handleSave() {
     if (!isValid || busy || inUse) return;
+    setResult(null);
     setPending("save");
     try {
       if (initial) {
@@ -151,7 +152,7 @@ function ConnectionForm({ open, onClose, initial }: Props) {
       }
       onClose();
     } catch (err: unknown) {
-      toast.error(`Failed to save · ${friendlyConnectionError(err, errorContext)}`);
+      setResult(`Failed to save · ${friendlyConnectionError(err, errorContext)}`);
     } finally {
       setPending(null);
     }
@@ -181,7 +182,7 @@ function ConnectionForm({ open, onClose, initial }: Props) {
         </>
       }
     >
-      <fieldset disabled={busy} onChange={() => setTestResult(null)} className="flex min-w-0 flex-col gap-4">
+      <fieldset disabled={busy} onChange={() => setResult(null)} className="flex min-w-0 flex-col gap-4">
         {inUse && <p role="status" className="text-sm text-amber-600">
           Finish or cancel transfers on this connection before saving changes.
         </p>}
@@ -354,7 +355,7 @@ function ConnectionForm({ open, onClose, initial }: Props) {
           </p>
         </div>
 
-        {testResult !== null && <TestResult result={testResult} />}
+        {result !== null && <ConnectionResult result={result} />}
       </fieldset>
     </Modal>
   );

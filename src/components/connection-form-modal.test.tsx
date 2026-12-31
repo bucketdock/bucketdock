@@ -129,6 +129,26 @@ describe("ConnectionFormModal", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it("dismisses bucket help when scrolling moves the trigger or the window resizes", async () => {
+    const user = userEvent.setup();
+    const { onClose } = renderCreateModal();
+    const help = screen.getByRole("button", { name: "When to use this" });
+    const scrollArea = screen.getByRole("group").parentElement!;
+
+    await user.click(help);
+    fireEvent.scroll(scrollArea);
+    expect(help).toHaveAttribute("aria-expanded", "true");
+    vi.spyOn(help, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 16, 16));
+    fireEvent.scroll(scrollArea);
+    expect(help).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(help);
+    expect(help).toHaveAttribute("aria-expanded", "true");
+    fireEvent.resize(window);
+    expect(help).toHaveAttribute("aria-expanded", "false");
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("preserves saved provider settings and clears unsaved credentials on reopen", async () => {
     const user = userEvent.setup();
     const initial = {
@@ -352,16 +372,15 @@ describe("ConnectionFormModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("maps backend errors to friendly save toasts", async () => {
+  it("shows R2 save errors in the form and keeps the footer actions available", async () => {
     const user = userEvent.setup();
     addConnectionMock.mockRejectedValueOnce(new Error("AccessDenied: no"));
 
-    renderCreateModal();
+    const { onClose } = renderCreateModal();
 
     await user.type(screen.getByLabelText("Name *"), "Prod");
-    const regionInput = screen.getByRole("textbox", { name: /Region/i });
-    await user.clear(regionInput);
-    await user.type(regionInput, "us-east-1");
+    await user.selectOptions(screen.getByLabelText("Provider *"), "r2");
+    await user.type(screen.getByLabelText("Account ID"), "account123");
     await user.type(
       screen.getByRole("textbox", { name: /Access Key ID/i }),
       "AKIA",
@@ -369,8 +388,21 @@ describe("ConnectionFormModal", () => {
     await user.type(screen.getByPlaceholderText("••••••••"), "SECRET");
     await user.click(screen.getByRole("button", { name: "Add" }));
 
-    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledTimes(1));
-    expect(String(toastErrorMock.mock.calls[0][0])).toContain("Access denied");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/Failed to save.*Access denied/);
+    expect(alert).toHaveFocus();
+    expect(toastErrorMock).not.toHaveBeenCalled();
     expect(useAppStore.getState().connections).toHaveLength(0);
+
+    const footer = screen.getByRole("dialog").querySelector("footer");
+    for (const name of ["Test", "Cancel", "Add"]) {
+      const button = screen.getByRole("button", { name });
+      expect(footer).toContainElement(button);
+      expect(button).toBeEnabled();
+    }
+    await user.type(screen.getByLabelText("Account ID"), "4");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });

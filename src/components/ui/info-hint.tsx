@@ -37,16 +37,18 @@ const toneStyles: Record<Tone, { btn: string; panel: string; Icon: React.Compone
 const PANEL_WIDTH = 288;
 
 export function InfoHint({ tone = 'info', label, children, className }: Props) {
-  const [open, setOpen] = React.useState(false);
   const [pos, setPos] = React.useState<React.CSSProperties | null>(null);
   const btnRef = React.useRef<HTMLButtonElement>(null);
   const panelRef = React.useRef<HTMLDivElement>(null);
   const styles = toneStyles[tone];
   const { Icon } = styles;
 
-  const updatePosition = React.useCallback(() => {
-    if (!btnRef.current) return;
-    const rect = btnRef.current.getBoundingClientRect();
+  function toggle(event: React.MouseEvent<HTMLButtonElement>) {
+    if (pos) {
+      setPos(null);
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
     const margin = 8;
     let left = rect.left;
     if (left + PANEL_WIDTH + margin > window.innerWidth) {
@@ -54,23 +56,26 @@ export function InfoHint({ tone = 'info', label, children, className }: Props) {
     }
     const above = rect.top > window.innerHeight - rect.bottom;
     setPos(above ? { bottom: window.innerHeight - rect.top + 6, left } : { top: rect.bottom + 6, left });
-  }, []);
+  }
 
   React.useEffect(() => {
-    if (!open) return;
-    updatePosition();
+    if (!pos) return;
+    const trigger = btnRef.current;
+    const top = trigger?.getBoundingClientRect().top;
     function onDocClick(e: MouseEvent) {
       const t = e.target as Node;
-      if (
-        btnRef.current?.contains(t) ||
-        panelRef.current?.contains(t)
-      ) return;
-      setOpen(false);
+      if (trigger?.contains(t) || panelRef.current?.contains(t)) return;
+      setPos(null);
     }
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape' || e.key === 'Tab') setOpen(false);
+      if (e.key === 'Escape' || e.key === 'Tab') setPos(null);
     }
-    function onScrollOrResize() { updatePosition(); }
+    function onScrollOrResize(event: Event) {
+      // Scrolling the trigger into view can deliver a scroll event after the click.
+      if (event.type === 'resize' || trigger?.getBoundingClientRect().top !== top) {
+        setPos(null);
+      }
+    }
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);
     window.addEventListener('resize', onScrollOrResize);
@@ -81,7 +86,7 @@ export function InfoHint({ tone = 'info', label, children, className }: Props) {
       window.removeEventListener('resize', onScrollOrResize);
       window.removeEventListener('scroll', onScrollOrResize, true);
     };
-  }, [open, updatePosition]);
+  }, [pos]);
 
   return (
     <>
@@ -89,13 +94,13 @@ export function InfoHint({ tone = 'info', label, children, className }: Props) {
         ref={btnRef}
         type="button"
         aria-label={label ?? 'More info'}
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        aria-expanded={pos !== null}
+        onClick={toggle}
         className={`inline-flex items-center justify-center w-4 h-4 rounded-full transition-colors ${styles.btn} ${className ?? ''}`}
       >
         <Icon className="w-3.5 h-3.5" />
       </button>
-      {open && pos && typeof document !== 'undefined' &&
+      {pos &&
         createPortal(
           <div
             ref={panelRef}
@@ -107,7 +112,7 @@ export function InfoHint({ tone = 'info', label, children, className }: Props) {
             <button
               type="button"
               aria-label="Close"
-              onClick={() => setOpen(false)}
+              onClick={() => setPos(null)}
               className="absolute top-1 right-1 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 opacity-60 hover:opacity-100"
             >
               <X className="w-3 h-3" />

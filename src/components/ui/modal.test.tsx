@@ -24,7 +24,10 @@ it("keeps the footer outside the scroll area, wraps Tab and restores focus on cl
   const save = screen.getByRole("button", { name: "Save" });
   const close = screen.getByRole("button", { name: "Close" });
   expect(input).toHaveFocus();
+  expect(dialog).toHaveClass("max-h-full", "flex-col", "overflow-hidden");
+  expect(close.parentElement).toHaveClass("shrink-0");
   expect(input.parentElement).toHaveClass("overflow-y-auto", "min-h-0");
+  expect(save.closest("footer")).toHaveClass("shrink-0");
   expect(save.closest("footer")?.parentElement).toBe(dialog);
   // A raw key event has no default Tab behavior in jsdom. The modal must
   // still reach buttons when native WebKit keyboard navigation skips them.

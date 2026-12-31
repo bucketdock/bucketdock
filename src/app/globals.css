@@ -52,6 +52,18 @@ body {
   overscroll-behavior: contain;
 }
 
+/* Fit notifications beside the widest form (max-w-lg). The wider file
+   preview keeps both actions on the right. */
+body:has([aria-modal="true"]) [data-sonner-toaster] {
+  left: 1rem;
+  right: auto;
+  max-width: calc((100vw - var(--container-lg)) / 2 - 2rem);
+
+  [data-sonner-toast] {
+    max-width: 100%;
+  }
+}
+
 /* macOS-style checkbox.
    Native unchecked checkboxes render bright white on macOS, which screams
    against the soft, translucent BucketDock chrome. We render our own:
