@@ -756,11 +756,17 @@ export default function ObjectBrowser() {
     } else if ((e.metaKey || e.ctrlKey) && e.key === "[") {
       // macOS Finder: ⌘[ goes back in history.
       e.preventDefault();
-      if (back.length > 0) goBack();
+      if (canBack) {
+        e.currentTarget.focus({ preventScroll: true });
+        goBack();
+      }
     } else if ((e.metaKey || e.ctrlKey) && e.key === "]") {
       // macOS Finder: ⌘] goes forward in history.
       e.preventDefault();
-      if (forward.length > 0) goForward();
+      if (canForward) {
+        e.currentTarget.focus({ preventScroll: true });
+        goForward();
+      }
     } else if ((e.metaKey || e.ctrlKey) && e.key === "i") {
       e.preventDefault();
       if (selectedFileKey) setInfoKey(selectedFileKey);

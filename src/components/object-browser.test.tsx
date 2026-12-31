@@ -1303,6 +1303,41 @@ describe("ObjectBrowser selection / checkbox behaviour", () => {
     expect(screen.getByLabelText("Select 2024")).toBeChecked();
   });
 
+  it("keeps arrow navigation working after keyboard Back and Forward", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    const browser = screen.getByRole("region", { name: "Object browser" });
+    await user.click(await screen.findByText("photos"));
+    await user.keyboard("{Enter}");
+    const file = await screen.findByLabelText("Select cover.jpg");
+    await user.keyboard("{ArrowUp}");
+    expect(file.closest("tr")).toHaveFocus();
+
+    await user.keyboard("{Meta>}[BracketLeft]{/Meta}");
+    const parent = await screen.findByLabelText("Select photos");
+    expect(browser).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(parent.closest("tr")).toHaveFocus();
+    expect(parent).toBeChecked();
+
+    await user.keyboard("{Meta>}[BracketRight]{/Meta}");
+    const child = await screen.findByLabelText("Select 2024");
+    expect(browser).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(child.closest("tr")).toHaveFocus();
+    expect(child).toBeChecked();
+  });
+
+  it("leaves the focused row alone when there is no history to navigate", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    const file = await screen.findByText("report.pdf");
+    await user.click(file);
+    await user.keyboard("{Meta>}[BracketLeft][BracketRight]{/Meta}");
+    expect(file.closest("tr")).toHaveFocus();
+    expect(screen.getByLabelText("Select report.pdf")).toBeChecked();
+  });
+
   it("keeps a Shift range from targeting a folder and its visible children twice", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
