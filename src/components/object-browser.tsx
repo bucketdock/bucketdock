@@ -43,6 +43,7 @@ import {
 } from "@/lib/tauri";
 import { useAppStore } from "@/store/app-store";
 import { useTransfersStore } from "@/store/transfers-store";
+import { preferences } from "@/lib/preferences";
 import { newBatchId, usableEtag } from "@/lib/transfer-plan";
 import { useObjectListings, useTransferRefresh, type ListingState } from "./use-object-listings";
 import { SearchEmptyState, SearchStatus, useBucketSearch } from "./bucket-search";
@@ -181,11 +182,10 @@ function clampColumnWidth(col: SortKey, n: number): number {
 
 function readStoredColumnWidths(): Record<SortKey, number> {
   const fallback = { ...COLUMN_WIDTH_DEFAULTS };
-  if (typeof window === "undefined") return fallback;
 
   const cols: SortKey[] = ["name", "type", "storage", "size", "modified"];
   for (const col of cols) {
-    const raw = window.localStorage.getItem(COLUMN_WIDTH_STORAGE_KEYS[col]);
+    const raw = preferences.getItem(COLUMN_WIDTH_STORAGE_KEYS[col]);
     const n = raw ? Number.parseInt(raw, 10) : NaN;
     fallback[col] = Number.isFinite(n)
       ? clampColumnWidth(col, n)
@@ -394,10 +394,9 @@ export default function ObjectBrowser() {
     Record<SortKey, number>
   >(() => readStoredColumnWidths());
   React.useEffect(() => {
-    if (typeof window === "undefined") return;
     const cols: SortKey[] = ["name", "type", "storage", "size", "modified"];
     for (const col of cols) {
-      window.localStorage.setItem(
+      preferences.setItem(
         COLUMN_WIDTH_STORAGE_KEYS[col],
         String(columnWidths[col]),
       );

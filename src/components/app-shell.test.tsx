@@ -78,6 +78,21 @@ describe("AppShell onboarding", () => {
     expect(screen.getByRole("button", { name: "Add connection" })).toBeEnabled();
   });
 
+  it.each([
+    ["getItem", "SecurityError"],
+    ["setItem", "QuotaExceededError"],
+  ] as const)("keeps saved connections usable when localStorage.%s fails", async (method, error) => {
+    vi.spyOn(Storage.prototype, method).mockImplementation(() => {
+      throw new DOMException("Storage unavailable", error);
+    });
+    vi.mocked(isTauri).mockReturnValue(true);
+    vi.mocked(listConnections).mockResolvedValue([saved]);
+    render(<AppShell />);
+
+    expect(await screen.findByText(saved.name)).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("collapses transfer history when deleting the last connection reveals onboarding", async () => {
     const user = userEvent.setup();
     useAppStore.setState({ connections: [saved] });

@@ -8,6 +8,7 @@ import ObjectBrowser from "./object-browser";
 import TransferQueue from "./transfer-queue";
 import { Button } from "./ui/button";
 import { EmptyState } from "./ui/empty-state";
+import { preferences } from "@/lib/preferences";
 import { isTauri, listConnections } from "@/lib/tauri";
 import { useAppStore } from "@/store/app-store";
 import { useHydrated } from "@/lib/use-hydrated";
@@ -18,15 +19,10 @@ const SIDEBAR_MAX = 520;
 const SIDEBAR_DEFAULT = 260;
 
 function readSidebarWidth(): number {
-  try {
-    const n = parseInt(localStorage.getItem(SIDEBAR_KEY) ?? "", 10);
-    if (Number.isFinite(n)) {
-      return Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, n));
-    }
-  } catch {
-    // Storage may be unavailable; keep the default width.
-  }
-  return SIDEBAR_DEFAULT;
+  const width = parseInt(preferences.getItem(SIDEBAR_KEY) ?? "", 10);
+  return Number.isFinite(width)
+    ? Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, width))
+    : SIDEBAR_DEFAULT;
 }
 
 export default function AppShell() {
@@ -82,11 +78,7 @@ function AppContent() {
     }
     function onUp() {
       setDragging(false);
-      try {
-        localStorage.setItem(SIDEBAR_KEY, String(sidebarWidth));
-      } catch {
-        /* ignore */
-      }
+      preferences.setItem(SIDEBAR_KEY, String(sidebarWidth));
     }
     document.addEventListener("mousemove", onMove);
     document.addEventListener("mouseup", onUp);
@@ -168,11 +160,7 @@ function AppContent() {
           }}
           onDoubleClick={() => {
             setSidebarWidth(SIDEBAR_DEFAULT);
-            try {
-              localStorage.setItem(SIDEBAR_KEY, String(SIDEBAR_DEFAULT));
-            } catch {
-              /* ignore */
-            }
+            preferences.setItem(SIDEBAR_KEY, String(SIDEBAR_DEFAULT));
           }}
           className={`relative w-1 shrink-0 cursor-col-resize group ${dragging ? "bg-blue-500/40" : "hover:bg-blue-500/20"}`}
           title="Drag to resize · double-click to reset"

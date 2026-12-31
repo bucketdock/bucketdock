@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
+import { preferences } from "@/lib/preferences";
 import type { Connection, BucketInfo } from "@/lib/tauri";
 
 interface AppStore {
@@ -182,11 +183,7 @@ export const useAppStore = create<AppStore>()(
     }),
     {
       name: "bucketdock-app-store",
-      storage: createJSONStorage(() =>
-        typeof window !== "undefined"
-          ? localStorage
-          : { getItem: () => null, setItem: () => {}, removeItem: () => {} },
-      ),
+      storage: createJSONStorage(() => preferences),
       // Only persist navigation state, not derived/fetched data.
       // History stacks are intentionally *not* persisted: a fresh app launch
       // starts with no back/forward, just like a fresh Finder window.
