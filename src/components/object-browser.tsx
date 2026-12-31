@@ -85,6 +85,11 @@ function fileBasename(path: string): string {
   return path.split("/").filter(Boolean).pop() ?? path;
 }
 
+// Expanded folders may not appear in the top-level listing.
+function isFolderKey(key: string) {
+  return key.endsWith("/");
+}
+
 async function copyToClipboard(text: string, success: string) {
   try {
     await navigator.clipboard.writeText(text);
@@ -288,7 +293,10 @@ export default function ObjectBrowser() {
   // A file checked before a background refresh must not select its replacement.
   const [selection, setSelection] = React.useState<Map<string, string | null>>(new Map());
   const selectedKeys = [...selection.keys()];
-  const [lastSelected, setLastSelected] = React.useState<string | null>(null);
+  const selectedFileKey = selectedKeys.length === 1 && !isFolderKey(selectedKeys[0])
+    ? selectedKeys[0]
+    : null;
+  const [rangeAnchor, setRangeAnchor] = React.useState<string | null>(null);
   const [contextMenu, setContextMenu] = React.useState<ContextMenuInfo | null>(
     null,
   );
@@ -350,7 +358,7 @@ export default function ObjectBrowser() {
     // cannot briefly appear under the new bucket or prefix.
     setPreviousContext(listingContext);
     setPreviousConnection(connection);
-    setLastSelected(null);
+    setRangeAnchor(null);
     setContextMenu(null);
     setModal(null);
     setInfoKey(null);
@@ -364,7 +372,7 @@ export default function ObjectBrowser() {
 
   function clearSelection() {
     setSelection(new Map());
-    setLastSelected(null);
+    setRangeAnchor(null);
     setContextMenu(null);
   }
 
@@ -407,7 +415,7 @@ export default function ObjectBrowser() {
       Object.entries(sizes).filter(([folder]) => !keys.some((key) => key.startsWith(folder))),
     ));
     refresh(keys);
-  }, [invalidateSearch, invalidateTypes, isCurrentLocation, refresh]);
+  }, [invalidateSearch, invalidateTypes, isCurrentLocation, refresh, setContextMenu]);
   useTransferRefresh(connId, bucket, prefix, softRefresh);
 
   // ── Derived ────────────────────────────────────────────────────────────────
@@ -503,7 +511,7 @@ export default function ObjectBrowser() {
   const retained = [...selection].filter(([key, etag]) => visibleEtags.get(key) === etag);
   if (!locationChanged && retained.length !== selection.size) {
     setSelection(new Map(retained));
-    setLastSelected(null);
+    setRangeAnchor(null);
   }
   if (contextMenu && visibleEtags.get(contextMenu.key) !== contextMenu.etag) {
     setContextMenu(null);
@@ -514,7 +522,7 @@ export default function ObjectBrowser() {
 
   function selectAll(checked: boolean) {
     setSelection(new Map(checked ? allKeys.map((key) => [key, visibleEtags.get(key) ?? null]) : []));
-    setLastSelected(null);
+    setRangeAnchor(null);
   }
 
   function reviewDelete(keys: string[]) {
@@ -589,54 +597,38 @@ export default function ObjectBrowser() {
   }, [queueFiles]);
 
   // ── Selection helpers ──────────────────────────────────────────────────────
-  //
-  // Selection is driven exclusively by the checkboxes (and the header
-  // "select all" checkbox / Cmd+A). Clicking elsewhere on a row never
-  // toggles a checkbox — rows still respond to double-click (navigate /
-  // preview) and right-click (context menu).
 
-  const handleCheckboxClick = (key: string, e: React.MouseEvent) => {
-    // Shift-click extends the selection from the last-clicked checkbox to
-    // the one just clicked (Finder-style range select).
-    if (e.shiftKey && lastSelected) {
-      const fromIdx = rangeKeys.indexOf(lastSelected);
-      const toIdx = rangeKeys.indexOf(key);
-      if (fromIdx !== -1 && toIdx !== -1) {
-        const [lo, hi] = fromIdx < toIdx ? [fromIdx, toIdx] : [toIdx, fromIdx];
-        setSelection((s) => {
-          const next = new Map(s);
-          for (const rangeKey of rangeKeys.slice(lo, hi + 1)) {
-            addSelectionWithHierarchy(next, rangeKey);
-          }
-          return next;
-        });
-        setLastSelected(key);
-        return;
+  function selectRow(key: string, extend: boolean, additive = false) {
+    const next = new Map(additive ? selection : undefined);
+
+    function add(rowKey: string) {
+      // Never target both a folder and its descendants. A new range visits
+      // parents first, so only a previous selection can contain children.
+      for (let i = rowKey.indexOf("/"); i !== -1; i = rowKey.indexOf("/", i + 1)) {
+        next.delete(rowKey.slice(0, i + 1));
       }
-    }
-    setSelection((s) => {
-      const next = new Map(s);
-      if (s.has(key)) next.delete(key);
-      else addSelectionWithHierarchy(next, key);
-      return next;
-    });
-    setLastSelected(key);
-  };
-
-  // Rows rendered from expanded children are folders too, but they are not
-  // part of the top-level `listing.folders` array. Treat trailing-slash keys
-  // as folders so subfolders get the same behavior as top-level folders.
-  const isFolderKey = React.useCallback((key: string) => key.endsWith("/"), []);
-
-  function addSelectionWithHierarchy(next: Map<string, string | null>, key: string) {
-    // A folder and its descendants cannot both be operation targets.
-    for (const selected of next.keys()) {
-      if ((isFolderKey(selected) && key.startsWith(selected)) ||
-          (isFolderKey(key) && selected.startsWith(key))) {
-        next.delete(selected);
+      if (additive && isFolderKey(rowKey)) {
+        for (const selected of selection.keys()) {
+          if (selected.startsWith(rowKey)) next.delete(selected);
+        }
       }
+      next.set(rowKey, visibleEtags.get(rowKey) ?? null);
     }
-    next.set(key, visibleEtags.get(key) ?? null);
+
+    const anchor = extend && rangeAnchor !== null ? rangeKeys.indexOf(rangeAnchor) : -1;
+    if (anchor !== -1) {
+      // Keep the anchor fixed so reversing Shift+Arrow shrinks the range.
+      const end = rangeKeys.indexOf(key);
+      if (end === -1) return;
+      for (let i = Math.min(anchor, end); i <= Math.max(anchor, end); i++) {
+        add(rangeKeys[i]);
+      }
+    } else {
+      if (next.has(key)) next.delete(key);
+      else add(key);
+      setRangeAnchor(key);
+    }
+    setSelection(next);
   }
 
   const openRowContextMenu = React.useCallback(
@@ -646,9 +638,9 @@ export default function ObjectBrowser() {
       isFolder: boolean,
       opts?: { toggleIfSame?: boolean },
     ) => {
-      // Row context menu acts on one row, so clear checkbox multi-selection.
+      // Row context menus act on one item.
       setSelection(new Map());
-      setLastSelected(null);
+      setRangeAnchor(null);
       setContextMenu((current) => {
         if (
           opts?.toggleIfSame &&
@@ -661,30 +653,103 @@ export default function ObjectBrowser() {
         return { position, key, isFolder, etag: visibleEtags.get(key) ?? null };
       });
     },
-    [visibleEtags],
+    [visibleEtags, setContextMenu],
   );
+
+  function openFolder(key: string) {
+    // Keep keyboard navigation in the browser when the old rows unmount.
+    containerRef.current?.focus({ preventScroll: true });
+    navigateInto(key.slice(prefix.length));
+  }
+
+  function rowProps(key: string, selected: boolean) {
+    const folder = isFolderKey(key);
+    const selectable = !folder || !filtering;
+    return {
+      "data-row-key": selectable ? key : undefined,
+      "aria-selected": selectable ? selected : undefined,
+      className: cn(
+        "border-b border-black/4 dark:border-white/6 cursor-pointer select-none scroll-mt-10 focus-visible:-outline-offset-2",
+        selected ? "bg-blue-50 dark:bg-blue-500/15" : "dark:bg-white/3 hover:bg-black/4 dark:hover:bg-white/7",
+      ),
+      tabIndex: selectable ? -1 : undefined,
+      onClick(e: React.MouseEvent<HTMLTableRowElement>) {
+        if (!selectable) return;
+        e.currentTarget.focus({ preventScroll: true });
+        selectRow(key, e.shiftKey, e.metaKey || e.ctrlKey);
+      },
+      onDoubleClick(e: React.MouseEvent<HTMLTableRowElement>) {
+        if ((e.target as Element).closest("button, input")) return;
+        if (folder) openFolder(key);
+        else setPreviewKey(key);
+      },
+      onContextMenu(e: React.MouseEvent) {
+        e.preventDefault();
+        openRowContextMenu({ x: e.clientX, y: e.clientY }, key, folder);
+      },
+    };
+  }
 
   // ── Keyboard shortcuts ─────────────────────────────────────────────────────
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    const target = e.target as HTMLElement;
-    if (e.nativeEvent.isComposing || modal || infoKey || editHeadersKey || previewKey ||
-        target.closest('[role="dialog"]')) return;
-    if (e.key === "Escape" && search) {
-      if (contextMenu || e.currentTarget.querySelector('[role="menu"]')) return;
-      e.preventDefault();
-      closeSearch();
+  function moveSelection(target: Element, step: 1 | -1, extend: boolean) {
+    const rows = containerRef.current?.querySelector("tbody")?.rows;
+    if (!rows) return;
+    const current = target.closest<HTMLTableRowElement>("tr[data-row-key]");
+    const start = current?.sectionRowIndex ?? (step === 1 ? -1 : rows.length);
+    for (let i = start + step; i >= 0 && i < rows.length; i += step) {
+      const row = rows[i];
+      const key = row.dataset.rowKey;
+      // Skip paging controls and folders shown only for filter context.
+      if (key === undefined) continue;
+      selectRow(key, extend);
+      row.focus({ preventScroll: true });
+      row.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       return;
     }
-    if (target.closest('textarea, select, input:not([type="checkbox"])')) return;
+  }
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement;
+    if (e.defaultPrevented || e.nativeEvent.isComposing || modal || infoKey || editHeadersKey ||
+        previewKey || contextMenu || target.closest('[role="dialog"]')) return;
+    const editing = target.closest('textarea, select, input:not([type="checkbox"])');
+    if (editing && e.key !== "Escape") return;
+    if (e.currentTarget.querySelector('[role="menu"]')) return;
+    const button = target.closest("button");
+    if (e.key === "Escape") {
+      if (selection.size && !editing) {
+        e.preventDefault();
+        // Selection actions disappear when cleared. Keep arrows working.
+        if (button) e.currentTarget.focus({ preventScroll: true });
+        clearSelection();
+      } else if (search) {
+        e.preventDefault();
+        closeSearch();
+      }
+      return;
+    }
+
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && !button) {
+      if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        e.preventDefault();
+        moveSelection(target, e.key === "ArrowDown" ? 1 : -1, e.shiftKey);
+        return;
+      }
+      if (e.key === " " && !e.shiftKey && !target.closest("input") && selectedFileKey) {
+        e.preventDefault();
+        if (!e.repeat) setPreviewKey(selectedFileKey);
+        return;
+      }
+    }
 
     if (e.key === "Delete" || (e.key === "Backspace" && selection.size > 0)) {
       e.preventDefault();
       if (selection.size > 0)
         reviewDelete(selectedKeys);
-    } else if (e.key === "Enter" && selection.size === 1 && !target.closest("button")) {
+    } else if (e.key === "Enter" && selection.size === 1 && !button) {
       const key = selectedKeys[0];
-      if (isFolderKey(key)) navigateInto(key.slice(prefix.length));
+      if (isFolderKey(key)) openFolder(key);
     } else if ((e.metaKey || e.ctrlKey) && e.key === "a") {
       e.preventDefault();
       selectAll(true);
@@ -698,9 +763,7 @@ export default function ObjectBrowser() {
       if (forward.length > 0) goForward();
     } else if ((e.metaKey || e.ctrlKey) && e.key === "i") {
       e.preventDefault();
-      if (selectedKeys.length === 1 && !isFolderKey(selectedKeys[0])) {
-        setInfoKey(selectedKeys[0]);
-      }
+      if (selectedFileKey) setInfoKey(selectedFileKey);
     }
   };
 
@@ -786,10 +849,7 @@ export default function ObjectBrowser() {
         setModal({ type: "newFolder" });
       },
       getInfo: () => {
-        if (selection.size === 1) {
-          const k = selectedKeys[0];
-          if (!k.endsWith("/")) setInfoKey(k);
-        }
+        if (selectedFileKey) setInfoKey(selectedFileKey);
       },
     };
   });
@@ -931,8 +991,7 @@ export default function ObjectBrowser() {
       name: objects.length === 1 ? fileBasename(objects[0].key) : `Delete ${objects.length} objects`,
       subtitle: `${bucket}/${prefix}`,
     });
-    setSelection(new Map());
-    setLastSelected(null);
+    clearSelection();
   };
 
   // If listing metadata is incomplete, obtain the source identity while the
@@ -1166,7 +1225,7 @@ export default function ObjectBrowser() {
       ? bucket
       : breadcrumbSegments[breadcrumbSegments.length - 1];
   const hasSelection = selection.size > 0;
-  const selectedFolderKeys = selectedKeys.filter((k) => isFolderKey(k));
+  const selectedFolderKeys = selectedKeys.filter(isFolderKey);
   const hasSelectedFolders = selectedFolderKeys.length > 0;
   const bulkSelectedCount = allKeys.reduce(
     (count, key) => count + (selection.has(key) ? 1 : 0),
@@ -1176,8 +1235,6 @@ export default function ObjectBrowser() {
     allKeys.length > 0 && bulkSelectedCount === allKeys.length;
   const someChecked =
     bulkSelectedCount > 0 && bulkSelectedCount < allKeys.length;
-  const singleSelectedIsFile =
-    selection.size === 1 && !isFolderKey(selectedKeys[0]);
   const canBack = back.length > 0;
   const canForward = forward.length > 0;
 
@@ -1205,18 +1262,7 @@ export default function ObjectBrowser() {
     return (
       <React.Fragment key={folder}>
         <tr
-          onDoubleClick={() => navigateInto(folder.slice(prefix.length))}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            openRowContextMenu({ x: e.clientX, y: e.clientY }, folder, true);
-          }}
-          className={cn(
-            // Slightly lighter than the page background so rows pop in dark
-            // mode and don't read as a flat dark-gray block.
-            "border-b border-black/4 dark:border-white/6 dark:bg-white/3 cursor-pointer select-none",
-            "hover:bg-black/4 dark:hover:bg-white/7",
-            isSelected && "bg-blue-50 dark:bg-blue-500/15",
-          )}
+          {...rowProps(folder, isSelected)}
           data-testid={`folder-row-${folder}`}
         >
           <td
@@ -1232,7 +1278,7 @@ export default function ObjectBrowser() {
               title={filtering ? "Clear the filter to select an entire folder" : undefined}
               onClick={(e) => {
                 e.stopPropagation();
-                handleCheckboxClick(folder, e);
+                selectRow(folder, e.shiftKey, true);
               }}
               onChange={() => {
                 /* handled by onClick so we can read modifier keys */
@@ -1359,16 +1405,7 @@ export default function ObjectBrowser() {
       <tr
         key={file.key}
         data-file-key={file.key}
-        onDoubleClick={() => setPreviewKey(file.key)}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          openRowContextMenu({ x: e.clientX, y: e.clientY }, file.key, false);
-        }}
-        className={cn(
-          "border-b border-black/4 dark:border-white/6 dark:bg-white/3 cursor-pointer select-none",
-          "hover:bg-black/4 dark:hover:bg-white/7",
-          isSelected && "bg-blue-50 dark:bg-blue-500/15",
-        )}
+        {...rowProps(file.key, isSelected)}
       >
         <td
           className="py-1 text-center"
@@ -1381,7 +1418,7 @@ export default function ObjectBrowser() {
             checked={isSelected}
             onClick={(e) => {
               e.stopPropagation();
-              handleCheckboxClick(file.key, e);
+              selectRow(file.key, e.shiftKey, true);
             }}
             onChange={() => {
               /* handled by onClick so we can read modifier keys */
@@ -1513,9 +1550,8 @@ export default function ObjectBrowser() {
   const handleHeaderDownload = () => void handleDownload(selectedKeys);
   const handleHeaderCopy = () =>
     setModal({ type: "copyTo", keys: selectedKeys, mode: "copy" });
-  const singleSelectedKey = selection.size === 1 ? selectedKeys[0] : null;
   const toolbarItems: OverflowItem[] = [];
-  if (hasSelection && selection.size === 1 && singleSelectedIsFile) {
+  if (selectedFileKey) {
     toolbarItems.push({
       key: "preview",
       priority: 30,
@@ -1523,7 +1559,7 @@ export default function ObjectBrowser() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => setPreviewKey(selectedKeys[0])}
+          onClick={() => setPreviewKey(selectedFileKey)}
         >
           <Eye className="w-3.5 h-3.5" />
           Preview
@@ -1532,7 +1568,7 @@ export default function ObjectBrowser() {
       menu: {
         label: "Preview",
         icon: <Eye className="w-3.5 h-3.5" />,
-        onClick: () => singleSelectedKey && setPreviewKey(singleSelectedKey),
+        onClick: () => setPreviewKey(selectedFileKey),
       },
     });
   }
@@ -1608,7 +1644,7 @@ export default function ObjectBrowser() {
         setModal({ type: "copyTo", keys: selectedKeys, mode: "move" }),
     },
   });
-  if (hasSelection && selection.size === 1 && singleSelectedIsFile) {
+  if (selectedFileKey) {
     toolbarItems.push({
       key: "info",
       priority: 20,
@@ -1616,7 +1652,7 @@ export default function ObjectBrowser() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => setInfoKey(selectedKeys[0])}
+          onClick={() => setInfoKey(selectedFileKey)}
           title="Get info"
         >
           <Info className="w-3.5 h-3.5" />
@@ -1626,7 +1662,7 @@ export default function ObjectBrowser() {
       menu: {
         label: "Get Info…",
         icon: <Info className="w-3.5 h-3.5" />,
-        onClick: () => singleSelectedKey && setInfoKey(singleSelectedKey),
+        onClick: () => setInfoKey(selectedFileKey),
       },
     });
     toolbarItems.push({
@@ -1636,7 +1672,7 @@ export default function ObjectBrowser() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => setEditHeadersKey(selectedKeys[0])}
+          onClick={() => setEditHeadersKey(selectedFileKey)}
           title="Edit headers and user metadata"
         >
           <Tag className="w-3.5 h-3.5" />
@@ -1646,8 +1682,7 @@ export default function ObjectBrowser() {
       menu: {
         label: "Edit Headers…",
         icon: <Tag className="w-3.5 h-3.5" />,
-        onClick: () =>
-          singleSelectedKey && setEditHeadersKey(singleSelectedKey),
+        onClick: () => setEditHeadersKey(selectedFileKey),
       },
     });
   }
@@ -1697,10 +1732,12 @@ export default function ObjectBrowser() {
   return (
     <div
       ref={containerRef}
+      role="region"
+      aria-label="Object browser"
       tabIndex={0}
       onKeyDown={handleKeyDown}
       className={cn(
-        "flex flex-col h-full outline-none transition-[box-shadow,background-color]",
+        "flex flex-col h-full focus-visible:-outline-offset-2 transition-[box-shadow,background-color]",
         isDragOver &&
           "ring-2 ring-inset ring-[#007AFF] bg-blue-50/20 dark:bg-blue-950/20",
       )}

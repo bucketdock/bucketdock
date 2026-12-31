@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ObjectPreview } from "@/lib/tauri";
 
@@ -60,6 +61,46 @@ const props = {
   open: true, onClose: vi.fn(), onDownload: vi.fn(), connectionId: "c", bucket: "b",
 };
 
+it("closes on a second Space without opening a link or downloading", async () => {
+  const user = userEvent.setup();
+  readPreview.mockResolvedValueOnce(preview("Some notes"));
+  const view = (open: boolean) => (
+    <>
+      <button>Preview</button>
+      <FilePreviewModal {...props} open={open} objectKey="notes.txt" />
+    </>
+  );
+  const { rerender } = render(view(false));
+  const opener = screen.getByRole("button", { name: "Preview" });
+  opener.focus();
+  rerender(view(true));
+  const content = await screen.findByText("Some notes");
+  expect(document.activeElement).toContainElement(content);
+  expect(fireEvent.keyDown(document.activeElement!, { key: " ", repeat: true })).toBe(false);
+  expect(props.onClose).not.toHaveBeenCalled();
+
+  await user.keyboard(" ");
+  expect(props.onClose).toHaveBeenCalledOnce();
+  expect(sign).not.toHaveBeenCalled();
+  expect(props.onDownload).not.toHaveBeenCalled();
+  rerender(view(false));
+  expect(opener).toHaveFocus();
+});
+
+it("keeps Space available to media controls and focused actions", async () => {
+  const user = userEvent.setup();
+  readPreview.mockResolvedValueOnce({ ...preview("media"), content_type: "video/mp4" });
+  render(<FilePreviewModal {...props} objectKey="clip.mp4" />);
+  const video = await screen.findByLabelText("clip.mp4", { selector: "video" });
+  expect(fireEvent.keyDown(video, { key: " " })).toBe(true);
+  screen.getByRole("button", { name: "Download" }).focus();
+  await user.keyboard(" ");
+  expect(props.onDownload).toHaveBeenCalledOnce();
+  expect(props.onClose).not.toHaveBeenCalled();
+  await user.keyboard("{Escape}");
+  expect(props.onClose).toHaveBeenCalledOnce();
+});
+
 it.each([
   ["image.png", "img", "image/png", "png"],
   ["song", "audio", "audio/mpeg", "audio"],
@@ -83,7 +124,7 @@ it("renders a complete media object above 4 MiB and offers a download on decode 
   const large = preview("x".repeat(4 * 1024 * 1024 + 1));
   readPreview.mockResolvedValueOnce({ ...large, content_type: "video/mp4" });
   render(<FilePreviewModal {...props} objectKey="clip.mp4" />);
-  const video = await screen.findByLabelText("clip.mp4");
+  const video = await screen.findByLabelText("clip.mp4", { selector: "video" });
   expect(readPreview).toHaveBeenCalledWith("c", "b", "clip.mp4", 32 * 1024 * 1024);
   expect(vi.mocked(URL.createObjectURL).mock.calls[0][0]).toMatchObject({ size: large.size });
   fireEvent.error(video);

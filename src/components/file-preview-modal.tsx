@@ -229,6 +229,7 @@ function FilePreview({ open, onClose, onDownload, connectionId, bucket, objectKe
     <Modal
       open={open}
       onClose={onClose}
+      closeOnSpace
       title={fileName}
       className="max-w-3xl"
       footer={(

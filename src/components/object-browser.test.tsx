@@ -20,6 +20,7 @@ const isTauriMock = vi.fn(() => false);
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 const listObjectsMock = vi.fn();
 const searchObjectsMock = vi.fn();
+const readObjectPreviewMock = vi.fn();
 const getObjectMetadataMock = vi.fn();
 const renameObjectMock = vi.fn();
 const renamePrefixMock = vi.fn();
@@ -34,6 +35,7 @@ vi.mock("@/lib/tauri", async () => {
     ...actual,
     listObjects: (...args: unknown[]) => listObjectsMock(...args),
     searchObjects: (...args: unknown[]) => searchObjectsMock(...args),
+    readObjectPreview: (...args: unknown[]) => readObjectPreviewMock(...args),
     listBuckets: async () => [{ name: "my-bucket", creation_date: null }],
     getObjectMetadata: (...args: unknown[]) => getObjectMetadataMock(...args),
     renameObject: (...args: unknown[]) => renameObjectMock(...args),
@@ -126,6 +128,9 @@ beforeEach(() => {
   pendingItems = [];
   listObjectsMock.mockReset();
   searchObjectsMock.mockReset();
+  readObjectPreviewMock.mockReset().mockResolvedValue({
+    content_type: "text/plain", body_b64: btoa("Preview text"), size: 12, complete: true,
+  });
   getObjectMetadataMock.mockReset();
   renameObjectMock.mockReset();
   renamePrefixMock.mockReset();
@@ -991,6 +996,10 @@ describe("ObjectBrowser header bulk actions", () => {
     expect(await screen.findByRole("dialog", { name: "Copy 2 items to…" })).toBeVisible();
     await user.keyboard("{Escape}");
     expect(screen.getByRole("button", { name: "Copy to…" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("selection-count")).toBeNull();
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByText("photos").closest("tr")).toHaveFocus();
   });
 
   it("prioritizes Download when only one selection action fits", async () => {
@@ -1236,22 +1245,124 @@ describe("ObjectBrowser selection / checkbox behaviour", () => {
     expect(screen.getByTestId("selection-count")).toHaveTextContent("3 selected");
   });
 
-  it("does not toggle a row's checkbox when clicking elsewhere on the row", async () => {
+  it("selects a row on click and toggles individual rows with Cmd-click", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
 
-    const fileName = await screen.findByText("report.pdf");
-    const checkbox = screen.getByLabelText(
-      "Select report.pdf",
-    ) as HTMLInputElement;
-    expect(checkbox.checked).toBe(false);
+    const file = await screen.findByText("report.pdf");
+    const folder = screen.getByText("photos");
+    await user.click(file);
+    expect(file.closest("tr")).toHaveFocus();
+    expect(file.closest("tr")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByLabelText("Select report.pdf")).toBeChecked();
+    fireEvent.click(folder, { metaKey: true });
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("2 selected");
+    fireEvent.click(folder, { metaKey: true });
+    expect(screen.getByLabelText("Select photos")).not.toBeChecked();
+    expect(screen.getByLabelText("Select report.pdf")).toBeChecked();
 
-    // Click the row body (the file name cell) — selection must not change.
-    await user.click(fileName);
-    expect(checkbox.checked).toBe(false);
+    await user.click(folder);
+    expect(screen.getByLabelText("Select photos")).toBeChecked();
+    expect(screen.getByLabelText("Select report.pdf")).not.toBeChecked();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("selection-count")).toBeNull();
   });
 
-  it("toggles selection only when the row's checkbox is clicked", async () => {
+  it("extends and shrinks ranges across expanded rows from a fixed anchor", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    await user.click(await screen.findByTestId("disclosure-photos/"));
+    const child = await screen.findByText("2024");
+    expect(screen.queryByTestId("selection-count")).toBeNull();
+    await user.click(child);
+    fireEvent.click(screen.getByText("report.pdf"), { shiftKey: true });
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("3 selected");
+    expect(screen.getByLabelText("Select photos")).not.toBeChecked();
+
+    await user.keyboard("{Shift>}{ArrowUp}{/Shift}");
+    expect(screen.getByText("cover.jpg").closest("tr")).toHaveFocus();
+    expect(screen.getByLabelText("Select cover.jpg")).toBeChecked();
+    expect(screen.getByLabelText("Select report.pdf")).not.toBeChecked();
+    await user.keyboard("{Shift>}{ArrowDown}{/Shift}");
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("3 selected");
+    await user.keyboard("{ArrowUp}");
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("1 selected");
+    expect(screen.getByLabelText("Select cover.jpg")).toBeChecked();
+  });
+
+  it("opens a folder with Return and continues navigating inside it", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    await user.click(await screen.findByText("report.pdf"));
+    await user.keyboard("{ArrowUp}{Enter}");
+    expect(useAppStore.getState().prefix).toBe("photos/");
+    const child = await screen.findByText("2024");
+    expect(screen.getByRole("region", { name: "Object browser" })).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(child.closest("tr")).toHaveFocus();
+    expect(screen.getByLabelText("Select 2024")).toBeChecked();
+  });
+
+  it("keeps a Shift range from targeting a folder and its visible children twice", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    await user.click(await screen.findByTestId("disclosure-photos/"));
+    await screen.findByText("cover.jpg");
+    await user.click(screen.getByText("photos"));
+    await user.keyboard("{Shift>}{ArrowDown}{ArrowDown}{/Shift}");
+    expect(screen.getByLabelText("Select photos")).not.toBeChecked();
+    expect(screen.getByLabelText("Select 2024")).toBeChecked();
+    expect(screen.getByLabelText("Select cover.jpg")).toBeChecked();
+    await user.keyboard("{Shift>}{ArrowUp}{ArrowUp}{/Shift}");
+    expect(screen.getByLabelText("Select photos")).toBeChecked();
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("1 selected");
+  });
+
+  it("skips filtered folders and leaves typing and checkbox shortcuts alone", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    await user.click(await screen.findByTestId("disclosure-photos/"));
+    await screen.findByText("cover.jpg");
+    const filter = screen.getByLabelText("Filter");
+    await user.type(filter, "o ");
+    await user.keyboard("{ArrowDown}");
+    expect(filter).toHaveValue("o ");
+    expect(filter).toHaveFocus();
+    await user.click(screen.getByText("photos"));
+    expect(screen.queryByTestId("selection-count")).toBeNull();
+    await user.click(screen.getByText("cover.jpg"));
+    await user.keyboard("{ArrowUp}");
+    expect(screen.getByLabelText("Select photos")).not.toBeChecked();
+    const checkbox = screen.getByLabelText("Select cover.jpg");
+    expect(checkbox).toBeChecked();
+    checkbox.focus();
+    await user.keyboard(" ");
+    expect(checkbox).not.toBeChecked();
+    expect(readObjectPreviewMock).not.toHaveBeenCalled();
+  });
+
+  it("toggles one file preview with Space and keeps double-click preview", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    const file = await screen.findByText("report.pdf");
+    await user.click(file);
+    fireEvent.keyDown(file, { key: " ", repeat: true });
+    expect(readObjectPreviewMock).not.toHaveBeenCalled();
+    await user.keyboard(" ");
+    expect(await screen.findByText("Preview text")).toBeVisible();
+    await user.keyboard(" ");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(file.closest("tr")).toHaveFocus();
+    await user.dblClick(file);
+    expect(await screen.findByText("Preview text")).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.getByLabelText("Select report.pdf")).toBeChecked();
+    fireEvent.click(screen.getByText("photos"), { metaKey: true });
+    await user.keyboard(" ");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("toggles a checkbox without also handling a row click", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
 
@@ -1942,6 +2053,20 @@ describe("ObjectBrowser recursive search", () => {
     expect(screen.getByLabelText("Filter")).toHaveFocus();
   });
 
+  it("previews the full key when navigating results with the same filename", async () => {
+    const user = userEvent.setup();
+    searchObjectsMock.mockResolvedValueOnce(page(["spring/test.txt", "winter/test.txt"]));
+    render(<ObjectBrowser />);
+    submit("test");
+    await user.click(await screen.findByLabelText("Select spring/test.txt"));
+    await user.keyboard("{ArrowDown} ");
+    expect(await screen.findByText("Preview text")).toBeVisible();
+    expect(readObjectPreviewMock).toHaveBeenCalledWith("c1", "my-bucket", "winter/test.txt", expect.any(Number));
+    await user.keyboard(" {Escape}");
+    expect(screen.queryByTestId("selection-count")).toBeNull();
+    expect(screen.getByLabelText("Search files")).toHaveValue("test");
+  });
+
   it("sorts by filename and limits bulk delete to the matches selected before more arrive", async () => {
     let finish!: (value: unknown) => void;
     searchObjectsMock
@@ -2106,6 +2231,25 @@ describe("ObjectBrowser recursive search", () => {
 describe("ObjectBrowser paged listings", () => {
   const file = (key: string, size = 1) => ({ key, etag: "v1", size });
   const more = () => screen.getByRole("button", { name: "Load more" });
+
+  it("skips inline paging controls when navigating in either direction", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    const photos = await screen.findByTestId("disclosure-photos/");
+    listObjectsMock.mockResolvedValueOnce({
+      folders: [], files: [file("photos/a.jpg")], next_continuation_token: "more",
+    });
+    await user.click(photos);
+    const child = await screen.findByText("a.jpg");
+    expect(more()).toBeVisible();
+    await user.click(child);
+    await user.keyboard("{Shift>}{ArrowDown}{/Shift}");
+    expect(screen.getByText("report.pdf").closest("tr")).toHaveFocus();
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("2 selected");
+    await user.keyboard("{ArrowUp}");
+    expect(child.closest("tr")).toHaveFocus();
+    expect(listObjectsMock).toHaveBeenCalledTimes(2);
+  });
 
   it("reaches the 1,001st entry and keeps Load more when the filter finds nothing", async () => {
     listObjectsMock

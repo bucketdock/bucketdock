@@ -15,23 +15,30 @@ export interface ModalProps {
   footer?: React.ReactNode;
   /** Disable dismissal while an action that cannot be cancelled is pending. */
   busy?: boolean;
+  /** Focus preview content so Space dismisses it without triggering a footer action. */
+  closeOnSpace?: boolean;
   className?: string;
 }
 
-export function Modal({ open, onClose, title, children, footer, busy, className }: ModalProps) {
+export function Modal({ open, onClose, title, children, footer, busy, closeOnSpace, className }: ModalProps) {
   const mounted = useHydrated();
   const titleId = React.useId();
   const dialog = React.useRef<HTMLDivElement>(null);
+  const body = React.useRef<HTMLDivElement>(null);
 
   const handleKey = React.useEffectEvent((event: KeyboardEvent) => {
     const panel = dialog.current;
     if (!panel || event.defaultPrevented || event.isComposing) return;
-    if (event.key === 'Escape') {
+    const space = closeOnSpace && event.key === ' ' &&
+      !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey &&
+      (event.target === body.current || event.target === panel);
+    if (event.key === 'Escape' || space) {
       // A help popover above the form gets the first Escape.
       const dialogs = document.querySelectorAll('[role="dialog"]');
       if (dialogs[dialogs.length - 1] !== panel) return;
       event.preventDefault();
-      if (!busy) onClose();
+      if (busy || (space && event.repeat)) return;
+      onClose();
     }
     if (event.key !== 'Tab') return;
     // Controls can become disabled during a save, or appear after a load.
@@ -51,7 +58,8 @@ export function Modal({ open, onClose, title, children, footer, busy, className 
     const panel = dialog.current;
     if (!panel || !open || !mounted) return;
     const opener = document.activeElement;
-    const first = panel.querySelector<HTMLElement>('input:enabled, select:enabled, textarea:enabled')
+    const first = (closeOnSpace ? body.current : null)
+      ?? panel.querySelector<HTMLElement>('input:enabled, select:enabled, textarea:enabled')
       ?? panel.querySelector<HTMLElement>('footer button:enabled')
       ?? panel.querySelector<HTMLElement>('button:enabled');
     (first ?? panel).focus();
@@ -60,7 +68,7 @@ export function Modal({ open, onClose, title, children, footer, busy, className 
       document.removeEventListener('keydown', handleKey);
       if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
     };
-  }, [open, mounted]);
+  }, [open, mounted, closeOnSpace]);
 
   if (!open || !mounted) return null;
 
@@ -88,7 +96,7 @@ export function Modal({ open, onClose, title, children, footer, busy, className 
             <X className="w-4 h-4" />
           </Button>
         </div>
-        <div tabIndex={0} className="min-h-0 overflow-y-auto overscroll-contain px-5 py-4">{children}</div>
+        <div ref={body} tabIndex={0} className="min-h-0 overflow-y-auto overscroll-contain px-5 py-4">{children}</div>
         {footer && (
           <footer className="flex shrink-0 items-center justify-end gap-2 border-t border-black/8 dark:border-white/8 px-5 py-3">
             {footer}
