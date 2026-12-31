@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.20](https://github.com/bucketdock/bucketdock/compare/v0.1.19...v0.1.20) (2026-12-30)
+
+
+### Features
+
+* paginate object listings and fetch content types for visible rows ([d420bbc](https://github.com/bucketdock/bucketdock/commit/d420bbc3fad876ac444e8c1075d2d5cc09d2fef2))
+* support larger multipart uploads and abort incomplete transfers ([e3f8e9e](https://github.com/bucketdock/bucketdock/commit/e3f8e9e1cbe5ecdc87731945a896bd73d0913f4e))
+
+
+### Bug Fixes
+
+* keep dialog actions visible and restore keyboard focus ([98e95dc](https://github.com/bucketdock/bucketdock/commit/98e95dce04b04550c9b633738e0fc0dff2f6c953))
+* limit concurrent transfers and handle cancellations and partial failures ([142ef78](https://github.com/bucketdock/bucketdock/commit/142ef786f9508e2040f92476ff978df851c1597e))
+* preserve metadata and verify destination versions before removing originals ([d3e4ca1](https://github.com/bucketdock/bucketdock/commit/d3e4ca18aa3db77a08f61b534686dbd6b881df26))
+* preview media locally and generate temporary links only on request ([8e624a9](https://github.com/bucketdock/bucketdock/commit/8e624a9e6b0667aeb0b5fd97f63ade16f1d4b90f))
+* test edited connection settings and report access for each bucket ([81fabd6](https://github.com/bucketdock/bucketdock/commit/81fabd6f635c47426f72eb9b691894b5c3b9be89))
+
+
+### Performance
+
+* group transfers and refresh affected listings once per batch ([50a1452](https://github.com/bucketdock/bucketdock/commit/50a1452e258f8f9b612479856ba07996848f5aa4))
+
 ## [0.1.19](https://github.com/bucketdock/bucketdock/compare/v0.1.18...v0.1.19) (2026-12-30)
 
 
