@@ -16,6 +16,7 @@ import {
   ArrowRightLeft,
   MoveRight,
   Search,
+  ListFilter,
   MoreHorizontal,
   Eye,
   Tag,
@@ -42,6 +43,7 @@ import { useAppStore } from "@/store/app-store";
 import { useTransfersStore } from "@/store/transfers-store";
 import { newBatchId, usableEtag } from "@/lib/transfer-plan";
 import { useObjectListings, useTransferRefresh, type ListingState } from "./use-object-listings";
+import { SearchEmptyState, SearchStatus, useBucketSearch } from "./bucket-search";
 import { useVisibleTypes } from "./use-visible-types";
 import ConnectionFormModal from "./connection-form-modal";
 import CopyToModal from "@/components/copy-to-modal";
@@ -348,11 +350,19 @@ export default function ObjectBrowser() {
     null,
   );
   const [previewKey, setPreviewKey] = React.useState<string | null>(null);
-  const [search, setSearch] = React.useState("");
+  const [filter, setFilter] = React.useState("");
+  const searchInput = React.useRef<HTMLInputElement>(null);
+  const bucketSearch = useBucketSearch(connId, bucket, prefix, isCurrentLocation);
+  const { state: search } = bucketSearch;
+  const searchFiles = search?.files;
+  const fileGroups = React.useMemo(
+    () => searchFiles ? [searchFiles] : Object.values(expanded).map((page) => page.files),
+    [expanded, searchFiles],
+  );
   const [sortKey, setSortKey] = React.useState<SortKey>("name");
   const [sortDir, setSortDir] = React.useState<SortDir>("asc");
   const { typeLabel, invalidate: invalidateTypes } = useVisibleTypes(
-    containerRef, connId, bucket, expanded, search, isCurrentLocation,
+    containerRef, connId, bucket, fileGroups, filter, isCurrentLocation,
   );
 
   // ── Folder size state ─────────────────────────────────────────────────────
@@ -435,20 +445,45 @@ export default function ObjectBrowser() {
     setInfoKey(null);
     setEditHeadersKey(null);
     setPreviewKey(null);
-    setSearch("");
+    setFilter("");
+    bucketSearch.resetForNavigation();
     setFolderSizes({});
     setSelection(new Map());
   }
 
-  const hardRefresh = React.useCallback(() => {
-    if (!isCurrentLocation()) return;
+  function clearSelection() {
     setSelection(new Map());
     setLastSelected(null);
     setContextMenu(null);
+  }
+
+  function submitSearch() {
+    clearSelection();
+    bucketSearch.start(search?.query ?? filter);
+    searchInput.current?.focus();
+  }
+
+  function handleSearchProgress() {
+    if (search?.status === "running") bucketSearch.cancel();
+    else void bucketSearch.resume();
+  }
+
+  function closeSearch() {
+    clearSelection();
+    bucketSearch.close();
+    searchInput.current?.focus();
+  }
+
+  const refreshDisabled = search?.status === "running" || search?.status === "ready";
+
+  function hardRefresh() {
+    if (refreshDisabled || !isCurrentLocation()) return;
+    clearSelection();
     setFolderSizes({});
     invalidateTypes();
+    if (search) return bucketSearch.start(search.query);
     for (const path of new Set([prefix, ...Object.keys(expanded)])) void load(path);
-  }, [expanded, invalidateTypes, isCurrentLocation, load, prefix]);
+  }
 
   const softRefresh = React.useCallback((keys: string[]) => {
     if (!isCurrentLocation()) return;
@@ -463,9 +498,9 @@ export default function ObjectBrowser() {
 
   // ── Derived ────────────────────────────────────────────────────────────────
 
-  const filtering = search.trim().length > 0;
+  const filtering = !!search || filter.trim().length > 0;
   const { visibleFolders, visibleFiles, visibleChildren, allKeys, rangeKeys, visibleSizes, visibleEtags } = React.useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = filter.trim().toLowerCase();
     const matches = (key: string) => key.slice(prefix.length).toLowerCase().includes(q);
     const visibleChildren = new Map<string, ListPage>();
     const dir = sortDir === "asc" ? 1 : -1;
@@ -488,6 +523,10 @@ export default function ObjectBrowser() {
           );
         case "name":
         default:
+          if (searchFiles) {
+            const byName = cmpName(fileBasename(a.key), fileBasename(b.key));
+            if (byName) return byName;
+          }
           return cmpName(
             a.key.slice(prefix.length),
             b.key.slice(prefix.length),
@@ -508,7 +547,11 @@ export default function ObjectBrowser() {
       const files = page.files.filter((file) => matches(file.key)).sort(compareFiles);
       return { folders, files, next_continuation_token: page.next_continuation_token };
     }
-    const { folders, files } = filterRows(listing);
+    // Recursive results are already matched by the backend. The local filter
+    // and expanded tree stay intact for when the user closes search.
+    const { folders, files } = searchFiles
+      ? { folders: [], files: [...searchFiles].sort(compareFiles) }
+      : filterRows(listing);
 
     // A folder shown for context may contain thousands of non-matches.
     // Filtered bulk actions can select loaded matching files, never a prefix.
@@ -540,7 +583,7 @@ export default function ObjectBrowser() {
       rangeKeys,
       allKeys: q ? rangeKeys : [...folders, ...files.map((f) => f.key)],
     };
-  }, [expanded, listing, prefix, search, sortKey, sortDir, typeLabel]);
+  }, [expanded, listing, prefix, filter, searchFiles, sortKey, sortDir, typeLabel]);
 
   // Drop hidden and replaced rows permanently, even if they later reappear.
   const retained = [...selection].filter(([key, etag]) => visibleEtags.get(key) === etag);
@@ -711,8 +754,14 @@ export default function ObjectBrowser() {
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     const target = e.target as HTMLElement;
-    if (modal || infoKey || editHeadersKey || previewKey ||
-        target.closest('[role="dialog"], textarea, select, input:not([type="checkbox"])')) return;
+    if (e.nativeEvent.isComposing || modal || infoKey || editHeadersKey || previewKey ||
+        target.closest('[role="dialog"]')) return;
+    if (e.key === "Escape" && search) {
+      e.preventDefault();
+      closeSearch();
+      return;
+    }
+    if (target.closest('textarea, select, input:not([type="checkbox"])')) return;
 
     if (e.key === "Delete" || (e.key === "Backspace" && selection.size > 0)) {
       e.preventDefault();
@@ -860,9 +909,7 @@ export default function ObjectBrowser() {
           // file:new_connection handled by ConnectionsSidebar
           // edit:find handled here by focusing the search input
           case "edit:find": {
-            const el = document.querySelector<HTMLInputElement>(
-              'input[aria-label="Filter"]',
-            );
+            const el = searchInput.current;
             el?.focus();
             el?.select();
             break;
@@ -1076,7 +1123,7 @@ export default function ObjectBrowser() {
         items.push({
           label: "Clear filter",
           onClick: () => {
-            setSearch("");
+            setFilter("");
             setSelection(new Map());
             setLastSelected(null);
           },
@@ -1096,6 +1143,20 @@ export default function ObjectBrowser() {
         icon: <Eye className="w-3.5 h-3.5" />,
         onClick: () => setPreviewKey(key),
       });
+      if (search) {
+        items.push({
+          label: "Open containing folder",
+          icon: <Folder className="w-3.5 h-3.5" />,
+          onClick: () => {
+            bucketSearch.close();
+            clearSelection();
+            setFilter("");
+            const parent = key.slice(0, key.lastIndexOf("/") + 1);
+            if (parent === prefix) void load(parent);
+            else setPrefix(parent);
+          },
+        });
+      }
     }
 
     items.push({
@@ -1364,6 +1425,7 @@ export default function ObjectBrowser() {
     depth: number,
   ) => {
     const displayName = file.key.slice(parentPrefix.length);
+    const parent = search ? displayName.slice(0, displayName.lastIndexOf("/") + 1) : "";
     const isSelected = selection.has(file.key);
     const modDate = file.last_modified ? new Date(file.last_modified) : null;
     return (
@@ -1406,7 +1468,14 @@ export default function ObjectBrowser() {
                 a disclosure triangle to their left. */}
             <span className="w-4 shrink-0" aria-hidden="true" />
             <FileIcon className="w-4 h-4 text-neutral-400 shrink-0" />
-            <TruncatedName>{displayName}</TruncatedName>
+            {parent ? (
+              <div className="flex-1 min-w-0">
+                <TruncatedName>{displayName.slice(parent.length)}</TruncatedName>
+                <div className="text-[11px] text-neutral-500">
+                  <TruncatedName>{parent}</TruncatedName>
+                </div>
+              </div>
+            ) : <TruncatedName>{displayName}</TruncatedName>}
           </div>
         </td>
         <td className="px-3 py-1 text-neutral-400 dark:text-neutral-500 truncate whitespace-nowrap">
@@ -1726,13 +1795,13 @@ export default function ObjectBrowser() {
         an explicit z on the toolbar the Upload dropdown would be painted
         beneath the table head.
       */}
-      <div className="relative z-20 flex items-center px-4 py-2 border-b border-black/8 dark:border-white/8 shrink-0 gap-3 min-h-[44px] flex-nowrap overflow-visible">
+      <div className="@container relative z-20 flex flex-wrap items-center px-4 py-2 border-b border-black/8 dark:border-white/8 shrink-0 gap-x-3 gap-y-1 min-h-[44px]">
         {/*
           Finder-style navigation cluster: back/forward chevrons followed by
           the current folder name. The full breadcrumb path lives in the
           path bar at the bottom of the window, mirroring macOS Finder.
         */}
-        <div className="flex items-center gap-2 min-w-0 shrink overflow-hidden">
+        <div className="flex flex-1 items-center gap-2 min-w-40 overflow-hidden">
           <div
             className="flex items-center gap-0.5 shrink-0"
             role="group"
@@ -1766,40 +1835,48 @@ export default function ObjectBrowser() {
           >
             {currentFolderName}
           </h2>
-        </div>
-
-        {/*
-          Right cluster — keep only a few primary controls always visible:
-            • Selection count
-            • Overflow "…" menu for all secondary actions
-            • Filter input
-            • Upload
-            • Refresh
-        */}
-        <div className="flex-1 min-w-0 flex items-center gap-2 flex-nowrap overflow-visible justify-end">
           {hasSelection && (
             <span
-              className="text-[11px] text-neutral-500 dark:text-neutral-400 select-none shrink-0 mr-4"
+              className="ml-auto text-[11px] text-neutral-500 dark:text-neutral-400 select-none shrink-0"
               data-testid="selection-count"
             >
               {selection.size} selected
             </span>
           )}
-          <div className="relative shrink-0">
-            <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-400 pointer-events-none" />
+        </div>
+
+        <div className="ml-auto flex items-center gap-2">
+          <div className="relative w-36 @max-[640px]:w-28 min-w-20">
+            {!search && <ListFilter className="absolute left-2 top-1/2 -translate-y-1/2 size-3.5 text-neutral-400 pointer-events-none" />}
             <Input
-              value={search}
+              ref={searchInput}
+              value={search?.query ?? filter}
               onChange={(e) => {
-                setSearch(e.target.value);
-                setSelection(new Map());
-                setLastSelected(null);
-                setContextMenu(null);
+                clearSelection();
+                if (search) bucketSearch.edit(e.target.value);
+                else setFilter(e.target.value);
               }}
-              placeholder="Filter…"
-              className="pl-7 h-7 w-36 text-xs"
-              aria-label="Filter"
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === "Enter" && search?.status !== "running") submitSearch();
+              }}
+              placeholder={search ? "Name or path…" : "Filter…"}
+              className={cn("h-7 text-xs", !search && "pl-7")}
+              aria-label={search ? "Search files" : "Filter"}
+              title={search ? "Search file names and paths" : "Filter loaded rows. Press Enter to search subfolders."}
             />
           </div>
+          <Button
+            variant={search ? "default" : "ghost"}
+            size="sm"
+            className="shrink-0"
+            title="Search this folder and all subfolders"
+            disabled={!!search && (!search.query.trim() || search.status === "running")}
+            onClick={submitSearch}
+          >
+            <Search className="size-3.5" />
+            <span className="@max-[420px]:sr-only">Search</span>
+          </Button>
           <UploadSplitButton
             onUploadFiles={handleUpload}
             onUploadFolder={handleUploadFolder}
@@ -1819,18 +1896,28 @@ export default function ObjectBrowser() {
             variant="ghost"
             size="icon"
             onClick={hardRefresh}
+            disabled={refreshDisabled}
             aria-label="Refresh"
             title="Refresh"
           >
             <RotateCw
-              className={cn("w-3.5 h-3.5", listing.loading && "animate-spin")}
+              className={cn("w-3.5 h-3.5", !search && listing.loading && "animate-spin")}
             />
           </Button>
         </div>
       </div>
 
+      {search && (
+        <SearchStatus
+          scope={`${bucket}/${prefix}`}
+          search={search}
+          onAction={handleSearchProgress}
+          onClose={closeSearch}
+        />
+      )}
+
       {/* ── Body ── */}
-      <div className="flex-1 min-h-0 overflow-auto">
+      <div key={search ? "search" : "browse"} className="flex-1 min-h-0 overflow-auto">
         {/*
           Only show the skeleton when we don't have any rows to show yet —
           a refresh on top of an already-populated table keeps the existing
@@ -1839,7 +1926,9 @@ export default function ObjectBrowser() {
           delete / upload / rename blanked the table for a frame, which
           read as the app flickering.
         */}
-        {listing.loading &&
+        {search && !search.files.length ? (
+          <SearchEmptyState status={search.status} />
+        ) : !search && listing.loading &&
         listing.folders.length === 0 &&
         listing.files.length === 0 ? (
           <table className="w-full table-fixed text-[13px]">
@@ -1910,7 +1999,7 @@ export default function ObjectBrowser() {
               ))}
             </tbody>
           </table>
-        ) : listing.error !== null && !listing.pages ? (
+        ) : !search && listing.error !== null && !listing.pages ? (
           <div className="flex h-full items-center justify-center">
             <EmptyState
               title="Couldn’t load objects"
@@ -2057,7 +2146,7 @@ export default function ObjectBrowser() {
         )}
       </div>
 
-      {(listing.next_continuation_token || listing.pages > 1) && (
+      {!search && (listing.next_continuation_token || listing.pages > 1) && (
         <div className="shrink-0 max-h-24 overflow-auto border-t border-black/8 dark:border-white/8 px-4 py-2">
           {paging(prefix, listing)}
         </div>

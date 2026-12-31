@@ -3,6 +3,7 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
@@ -18,6 +19,7 @@ import userEvent from "@testing-library/user-event";
 const isTauriMock = vi.fn(() => false);
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 const listObjectsMock = vi.fn();
+const searchObjectsMock = vi.fn();
 const getObjectMetadataMock = vi.fn();
 const renameObjectMock = vi.fn();
 const renamePrefixMock = vi.fn();
@@ -31,6 +33,7 @@ vi.mock("@/lib/tauri", async () => {
   return {
     ...actual,
     listObjects: (...args: unknown[]) => listObjectsMock(...args),
+    searchObjects: (...args: unknown[]) => searchObjectsMock(...args),
     listBuckets: async () => [{ name: "my-bucket", creation_date: null }],
     getObjectMetadata: (...args: unknown[]) => getObjectMetadataMock(...args),
     renameObject: (...args: unknown[]) => renameObjectMock(...args),
@@ -90,6 +93,7 @@ vi.mock("sonner", () => ({
 }));
 
 import { useAppStore } from "@/store/app-store";
+import { useBucketSearch } from "@/components/bucket-search";
 import ObjectBrowser, { folderDisplayName } from "@/components/object-browser";
 
 function seedStore(prefix = "") {
@@ -121,6 +125,7 @@ beforeEach(() => {
   isTauriMock.mockReturnValue(false);
   pendingItems = [];
   listObjectsMock.mockReset();
+  searchObjectsMock.mockReset();
   getObjectMetadataMock.mockReset();
   renameObjectMock.mockReset();
   renamePrefixMock.mockReset();
@@ -1601,6 +1606,215 @@ describe("ObjectBrowser row layout", () => {
     expect(row).not.toBeNull();
     const cells = row!.querySelectorAll(".whitespace-nowrap");
     expect(cells.length).toBeGreaterThan(0);
+  });
+});
+
+describe("ObjectBrowser recursive search", () => {
+  function page(keys: string[], next: string | null = null, scanned = keys.length) {
+    return {
+      files: keys.map((key) => ({ key, etag: "v1", size: 12 })),
+      scanned,
+      next_continuation_token: next,
+    };
+  }
+
+  function submit(query: string) {
+    const field = screen.getByLabelText(/^(Filter|Search files)$/);
+    fireEvent.change(field, { target: { value: query } });
+    fireEvent.keyDown(field, { key: "Enter" });
+  }
+
+  it("keeps filtering local and restores expanded rows and the filter on Escape", async () => {
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByTestId("disclosure-photos/"));
+    await screen.findByText("cover.jpg");
+    const filter = screen.getByLabelText("Filter");
+    fireEvent.change(filter, { target: { value: "cover" } });
+    fireEvent.click(screen.getByLabelText("Select cover.jpg"));
+    expect(searchObjectsMock).not.toHaveBeenCalled();
+    searchObjectsMock
+      .mockResolvedValueOnce(page([], "opaque/+==", 1000))
+      .mockResolvedValueOnce(page(["old/2022/cover.jpg"]));
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+
+    expect(await screen.findByLabelText("Select old/2022/cover.jpg")).not.toBeChecked();
+    expect(screen.getByText("old/2022/")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Complete · 1 match · 1,001 scanned");
+    expect(searchObjectsMock.mock.calls).toEqual([
+      ["c1", "my-bucket", "", "cover", null],
+      ["c1", "my-bucket", "", "cover", "opaque/+=="],
+    ]);
+    fireEvent.keyDown(screen.getByLabelText("Search files"), { key: "Escape" });
+    expect(screen.getByLabelText("Filter")).toHaveValue("cover");
+    expect(screen.getByLabelText("Select cover.jpg")).not.toBeChecked();
+    expect(screen.getByTestId("disclosure-photos/")).toHaveAttribute("aria-expanded", "true");
+    expect(listObjectsMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("searches only under the current prefix and keeps exact keys for duplicate names", async () => {
+    seedStore("photos/");
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByRole("button", { name: "Search" }));
+    expect(screen.getByLabelText("Search files")).toHaveFocus();
+    expect(screen.getByText("my-bucket/photos/")).toBeVisible();
+    submit("  ");
+    expect(searchObjectsMock).not.toHaveBeenCalled();
+    searchObjectsMock.mockResolvedValueOnce(page(["photos/2024/a.jpg", "photos/2025/a.jpg"]));
+    submit(" JPG ");
+    const second = await screen.findByLabelText("Select 2025/a.jpg");
+    expect(searchObjectsMock).toHaveBeenCalledWith("c1", "my-bucket", "photos/", "JPG", null);
+    expect(screen.getAllByText("a.jpg")).toHaveLength(2);
+    fireEvent.contextMenu(second);
+    dialogSaveMock.mockResolvedValueOnce("/tmp/a.jpg");
+    fireEvent.click(screen.getByRole("button", { name: "Download" }));
+    await waitFor(() => expect(enqueueDownloadMock).toHaveBeenCalledWith(
+      expect.objectContaining({ key: "photos/2025/a.jpg", localPath: "/tmp/a.jpg" }),
+    ));
+    fireEvent.contextMenu(second);
+    fireEvent.click(screen.getByRole("button", { name: "Open containing folder" }));
+    expect(useAppStore.getState().prefix).toBe("photos/2025/");
+    expect(await screen.findByLabelText("Filter")).toHaveValue("");
+    await screen.findByText("This folder is empty");
+  });
+
+  it("refreshes the containing folder when it is already open", async () => {
+    searchObjectsMock.mockResolvedValueOnce(page(["new.txt"]));
+    render(<ObjectBrowser />);
+    await screen.findByText("report.pdf");
+    submit("new");
+    fireEvent.contextMenu(await screen.findByText("new.txt"));
+    listObjectsMock.mockResolvedValueOnce({ ...page(["new.txt"]), folders: [] });
+    fireEvent.click(screen.getByText("Open containing folder"));
+    expect(screen.getByLabelText("Filter")).toHaveValue("");
+    expect(listObjectsMock).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText("new.txt")).toBeVisible();
+  });
+
+  it("stops a pending page and resumes from the last successful cursor", async () => {
+    const user = userEvent.setup();
+    let finish!: (value: unknown) => void;
+    searchObjectsMock
+      .mockResolvedValueOnce(page(["one.txt"], "next"))
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(page(["two.txt"]));
+    render(<ObjectBrowser />);
+    submit(".txt");
+    fireEvent.click(await screen.findByLabelText("Select one.txt"));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(searchObjectsMock).toHaveBeenCalledTimes(2);
+    screen.getByRole("button", { name: "Cancel" }).focus();
+    await user.keyboard("{Enter}");
+    await act(async () => finish(page(["late.txt"], "wrong")));
+    expect(searchObjectsMock).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("late.txt")).not.toBeInTheDocument();
+    screen.getByRole("button", { name: "Resume" }).focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByLabelText("Select two.txt")).not.toBeChecked();
+    expect(screen.getByLabelText("Select one.txt")).toBeChecked();
+    expect(searchObjectsMock).toHaveBeenLastCalledWith("c1", "my-bucket", "", ".txt", "next");
+  });
+
+  it("sorts by filename and limits bulk delete to the matches selected before more arrive", async () => {
+    let finish!: (value: unknown) => void;
+    searchObjectsMock
+      .mockResolvedValueOnce(page(["photos/a/z.jpg", "photos/b/a.jpg"], "more"))
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<ObjectBrowser />);
+    await screen.findByText("report.pdf");
+    submit("jpg");
+    await screen.findByText("a.jpg");
+    expect(document.querySelector("[data-file-key]")).toHaveAttribute("data-file-key", "photos/b/a.jpg");
+    const all = screen.getByLabelText("Select matching files");
+    fireEvent.click(all);
+    await act(async () => finish(page(["photos/c/late.jpg"])));
+    expect(all).toBePartiallyChecked();
+    expect(screen.getByLabelText("Select photos/c/late.jpg")).not.toBeChecked();
+    fireEvent.keyDown(all, { key: "Delete" });
+    const review = within(await screen.findByRole("dialog", { name: "Delete 2 objects?" }));
+    expect(review.getByText("photos/b/a.jpg")).toBeVisible();
+    expect(review.getByText("photos/a/z.jpg")).toBeVisible();
+    expect(listKeysUnderMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps partial results and retries the failed page without double counting matches", async () => {
+    searchObjectsMock
+      .mockResolvedValueOnce(page(["a.txt"], "retry/+"))
+      .mockRejectedValueOnce(new Error("Service unavailable"))
+      .mockResolvedValueOnce(page(["a.txt", "b.txt"]));
+    render(<ObjectBrowser />);
+    submit("txt");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Service unavailable");
+    expect(screen.getByText("a.txt")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("b.txt");
+    expect(screen.getByRole("status")).toHaveTextContent("2 matches · 3 scanned");
+    expect(searchObjectsMock.mock.calls[2]).toEqual(searchObjectsMock.mock.calls[1]);
+  });
+
+  it("bounds empty page scans, shows progress and continues on demand", async () => {
+    for (let i = 1; i <= 10; i++) searchObjectsMock.mockResolvedValueOnce(page([], String(i), 1000));
+    searchObjectsMock.mockResolvedValueOnce(page([], null, 2));
+    render(<ObjectBrowser />);
+    submit("not present");
+    const more = await screen.findByRole("button", { name: "Search more" });
+    expect(screen.getByRole("status")).toHaveTextContent("10,000 scanned");
+    expect(screen.getByText("No matches yet")).toBeVisible();
+    expect(searchObjectsMock).toHaveBeenCalledTimes(10);
+    fireEvent.click(more);
+    expect(await screen.findByText("No matching files")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("10,002 scanned");
+    expect(searchObjectsMock.mock.calls[10][4]).toBe("10");
+  });
+
+  it("stops a continuation token cycle without looping forever", async () => {
+    searchObjectsMock
+      .mockResolvedValueOnce(page([], "a"))
+      .mockResolvedValueOnce(page([], "b"))
+      .mockResolvedValueOnce(page([], "a"))
+      .mockResolvedValueOnce(page(["cat.jpg"]));
+    render(<ObjectBrowser />);
+    submit("cat");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Repeated search cursor");
+    expect(searchObjectsMock).toHaveBeenCalledTimes(3);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("cat.jpg")).toBeVisible();
+    expect(searchObjectsMock.mock.calls[3][4]).toBe("b");
+  });
+
+  it("pauses after the page reaching 1,000 matches without dropping the rest of that page", async () => {
+    const keys = Array.from({ length: 999 }, (_, i) => `file-${i}.txt`);
+    searchObjectsMock
+      .mockResolvedValueOnce(page(keys, "second"))
+      .mockResolvedValueOnce(page(["a.txt", "b.txt"], "third"))
+      .mockResolvedValueOnce(page(["c.txt"]));
+    const current = () => true;
+    const { result } = renderHook(() => useBucketSearch("c1", "my-bucket", "", current));
+    await act(async () => result.current.start("txt"));
+    expect(result.current.state?.status).toBe("more");
+    expect(result.current.state?.files).toHaveLength(1001);
+    expect(searchObjectsMock).toHaveBeenCalledTimes(2);
+    await act(async () => { await result.current.resume(); });
+    expect(searchObjectsMock.mock.calls[2][4]).toBe("third");
+    expect(result.current.state?.status).toBe("complete");
+    expect(result.current.state?.files).toHaveLength(1002);
+  });
+
+  it("discards late results after a new query or navigation", async () => {
+    let first!: (value: unknown) => void;
+    let second!: (value: unknown) => void;
+    searchObjectsMock
+      .mockReturnValueOnce(new Promise((resolve) => { first = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { second = resolve; }));
+    render(<ObjectBrowser />);
+    submit("old");
+    submit("new");
+    await act(async () => first(page(["old.txt"], "more")));
+    expect(screen.queryByText("old.txt")).not.toBeInTheDocument();
+    act(() => useAppStore.getState().selectBucket("another"));
+    await act(async () => second(page(["new.txt"], "more")));
+    expect(await screen.findByText("report.pdf")).toBeVisible();
+    expect(screen.queryByLabelText("Search files")).not.toBeInTheDocument();
+    expect(searchObjectsMock).toHaveBeenCalledTimes(2);
   });
 });
 

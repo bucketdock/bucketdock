@@ -3,7 +3,6 @@
 import * as React from "react";
 import { headObjectContentTypes, isTauri, type ObjectInfo } from "@/lib/tauri";
 import { fileExtension } from "@/lib/mime";
-import type { ListingState } from "./use-object-listings";
 
 interface CachedType {
   file: ObjectInfo;
@@ -21,8 +20,8 @@ export function useVisibleTypes(
   container: React.RefObject<HTMLElement | null>,
   connectionId: string | null,
   bucket: string | null,
-  listings: Record<string, ListingState>,
-  search: string,
+  fileGroups: ObjectInfo[][],
+  filter: string,
   isCurrentLocation: () => boolean,
 ) {
   const [cache, setCache] = React.useState(new Map<string, CachedType>());
@@ -57,8 +56,8 @@ export function useVisibleTypes(
     if (!isTauri() || !connectionId || !bucket || !container.current ||
         typeof IntersectionObserver === "undefined") return;
     const files = new Map<string, ObjectInfo>();
-    for (const listing of Object.values(listings)) {
-      for (const file of listing.files) files.set(file.key, file);
+    for (const group of fileGroups) {
+      for (const file of group) files.set(file.key, file);
     }
     let active = true;
     const observer = new IntersectionObserver((entries) => {
@@ -99,7 +98,7 @@ export function useVisibleTypes(
       active = false;
       observer.disconnect();
     };
-  }, [container, connectionId, bucket, listings, search, isCurrentLocation]);
+  }, [container, connectionId, bucket, fileGroups, filter, isCurrentLocation]);
 
   const typeLabel = React.useCallback((file: ObjectInfo) => {
     const cached = cache.get(file.key);
