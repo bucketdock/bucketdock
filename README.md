@@ -63,11 +63,13 @@ Choose **Replace** when prompted.
 - Modified column shows a short relative time with a full timestamp on hover
 - Right-pane Finder-style bucket grid when a connection is selected without a bucket
 
-### Copy an object key
+### Copy an object key or S3 URI
 
 Right-click a file, folder, or search result and choose **Copy Object Key**
 for the full path within the bucket, such as `photos/2025/sunset.jpg`.
-Folder prefixes keep their trailing slash.
+**Copy S3 URI** includes the bucket name, such as
+`s3://my-bucket/photos/2025/sunset.jpg`. Folder prefixes keep their trailing
+slash. Neither action grants access to the object.
 
 ### Object Operations
 

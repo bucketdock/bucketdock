@@ -6,6 +6,7 @@ import {
   FolderPlus,
   Download,
   Copy,
+  Link2,
   Trash2,
   Folder,
   File as FileIcon,
@@ -1159,6 +1160,11 @@ export default function ObjectBrowser() {
         label: "Copy Object Key",
         icon: <Copy className="w-3.5 h-3.5" />,
         onClick: () => void copyToClipboard(key, "Object key copied"),
+      },
+      {
+        label: "Copy S3 URI",
+        icon: <Link2 className="w-3.5 h-3.5" />,
+        onClick: () => void copyToClipboard(`s3://${bucket}/${key}`, "S3 URI copied"),
       },
     );
 

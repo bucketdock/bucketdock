@@ -750,6 +750,10 @@ describe("ObjectBrowser context menu", () => {
     fireEvent.contextMenu(subfolder);
     await user.click(screen.getByRole("button", { name: "Copy Object Key" }));
     expect(await navigator.clipboard.readText()).toBe("photos/2024/");
+
+    fireEvent.contextMenu(subfolder);
+    await user.click(screen.getByRole("button", { name: "Copy S3 URI" }));
+    expect(await navigator.clipboard.readText()).toBe("s3://my-bucket/photos/2024/");
     expect(listKeysUnderMock).not.toHaveBeenCalled();
   });
 
@@ -772,6 +776,11 @@ describe("ObjectBrowser context menu", () => {
     for (const name of ["Download", "Copy to…", "Move to…", "Delete", "Rename"]) {
       expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
     }
+    await user.click(screen.getByRole("button", { name: "Copy S3 URI" }));
+    expect(await navigator.clipboard.readText()).toBe("s3://my-bucket/photos/");
+    expect(screen.getByLabelText("Filter")).toHaveValue("cover.jpg");
+
+    fireEvent.contextMenu(screen.getByText("photos"));
     await user.click(screen.getByRole("button", { name: "Open" }));
     expect(useAppStore.getState().prefix).toBe("photos/");
     expect(screen.getByLabelText("Filter")).toHaveValue("");
@@ -1645,7 +1654,7 @@ describe("ObjectBrowser recursive search", () => {
     fireEvent.keyDown(field, { key: "Enter" });
   }
 
-  it("copies the exact search result key without encoding or shortening it", async () => {
+  it("copies the exact search result key and S3 URI without encoding or shortening them", async () => {
     const user = userEvent.setup();
     seedStore("photos/");
     const key = "photos/été//50% + #1.jpg";
@@ -1659,6 +1668,11 @@ describe("ObjectBrowser recursive search", () => {
     await user.click(screen.getByRole("button", { name: "Copy Object Key" }));
     expect(await navigator.clipboard.readText()).toBe(key);
     expect(toastSuccessMock).toHaveBeenCalledWith("Object key copied");
+
+    fireEvent.contextMenu(row);
+    await user.click(screen.getByRole("button", { name: "Copy S3 URI" }));
+    expect(await navigator.clipboard.readText()).toBe(`s3://my-bucket/${key}`);
+    expect(toastSuccessMock).toHaveBeenCalledWith("S3 URI copied");
     expect(searchObjectsMock).toHaveBeenCalledTimes(1);
   });
 
