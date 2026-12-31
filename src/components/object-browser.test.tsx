@@ -198,12 +198,12 @@ function finishUpload(key: string, batchId?: string, status = "done") {
   listener({ lastFinished }, { lastFinished: null });
 }
 
-// Model an unrelated upload finishing while the browser is still open.
-async function refreshInBackground() {
+// Model an upload finishing while the browser is still open.
+async function refreshInBackground(key = "other.jpg") {
   vi.useFakeTimers();
   try {
     await act(async () => {
-      finishUpload("other.jpg");
+      finishUpload(key);
       await vi.advanceTimersByTimeAsync(200);
     });
   } finally {
@@ -1844,6 +1844,63 @@ describe("ObjectBrowser recursive search", () => {
     expect(await screen.findByText("report.pdf")).toBeVisible();
     expect(screen.queryByLabelText("Search files")).not.toBeInTheDocument();
     expect(searchObjectsMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("revokes changed results and selection without silently restarting a scan", async () => {
+    searchObjectsMock.mockResolvedValueOnce(page(["other.jpg", "old/other.jpg"]));
+    render(<ObjectBrowser />);
+    submit("other");
+    fireEvent.click(await screen.findByLabelText("Select other.jpg"));
+    await refreshInBackground();
+    expect(screen.queryByLabelText("Select other.jpg")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Select old/other.jpg")).not.toBeChecked();
+    expect(screen.queryByTestId("selection-count")).not.toBeInTheDocument();
+    expect(screen.getByText(/Files changed/)).toBeVisible();
+    expect(searchObjectsMock).toHaveBeenCalledTimes(1);
+    searchObjectsMock.mockResolvedValueOnce(page(["fresh/other.jpg"]));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByLabelText("Select fresh/other.jpg")).not.toBeChecked();
+    expect(screen.queryByLabelText("Select old/other.jpg")).not.toBeInTheDocument();
+    expect(searchObjectsMock).toHaveBeenLastCalledWith("c1", "my-bucket", "", "other", null);
+  });
+
+  it("keeps scanning through unrelated uploads and ignores a pending page after a matching upload", async () => {
+    let finish!: (value: unknown) => void;
+    searchObjectsMock
+      .mockResolvedValueOnce(page(["keep.txt"], "next"))
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<ObjectBrowser />);
+    submit("TXT");
+    await screen.findByText("keep.txt");
+    await refreshInBackground("other.jpg");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeVisible();
+
+    await refreshInBackground("nested/new.txt");
+    await act(async () => finish(page(["nested/new.txt"], "late")));
+    expect(screen.getByText(/Files changed/)).toBeVisible();
+    expect(screen.getByText("keep.txt")).toBeVisible();
+    expect(screen.queryByText("new.txt")).not.toBeInTheDocument();
+    expect(searchObjectsMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("revokes matches inside a folder renamed while search is open, but keeps siblings", async () => {
+    let finish!: () => void;
+    renamePrefixMock.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    searchObjectsMock.mockResolvedValueOnce(page(["photos/nested/a.jpg", "photos-old/a.jpg"]));
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("photos"));
+    fireEvent.click(screen.getByText("Rename"));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByDisplayValue("photos"), { target: { value: "archive" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Rename" }));
+    expect(renamePrefixMock).toHaveBeenCalledWith("c1", "my-bucket", "photos/", "archive/");
+
+    submit("jpg");
+    fireEvent.click(await screen.findByLabelText("Select matching files"));
+    await act(async () => finish());
+    expect(screen.queryByLabelText("Select photos/nested/a.jpg")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Select photos-old/a.jpg")).toBeChecked();
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("1 selected");
   });
 });
 

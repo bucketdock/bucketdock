@@ -54,7 +54,7 @@ Choose **Replace** when prompted.
 - Empty states and loading skeletons
 - **Filter** narrows loaded rows as you type. Press **Return** or click **Search** to find files in the current folder and its subfolders. Start at the bucket root to search the whole bucket. Search matches any part of a file name or relative path, ignoring case. It does not read file contents.
 - Recursive search lists objects one page at a time. It pauses after ten pages or the page that reaches 1,000 new matches. Choose **Search more** to continue.
-- **Cancel** keeps the results from completed pages. A request already in progress may finish, but its results are ignored. **Resume** retries that page.
+- **Cancel** keeps the results from completed pages. A request already in progress may finish, but its results are ignored. **Resume** retries that page. If a change affects your results, use **Refresh** to restart the search.
 - Right-click a result and choose **Open containing folder** to browse its location. Press **Esc** to return to the previous filter and expanded folders.
 - Sortable columns: Name, Type, Storage Class, Size, Modified
 - The Name column is resizable so long filenames and folder names do not force the table wider than needed

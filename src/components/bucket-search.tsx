@@ -15,7 +15,7 @@ interface SearchState {
   files: ObjectInfo[];
   scanned: number;
   cursors: string[];
-  status: "ready" | "running" | "more" | "cancelled" | "complete" | "error";
+  status: "ready" | "running" | "more" | "cancelled" | "complete" | "error" | "changed";
   error?: string;
 }
 
@@ -30,7 +30,7 @@ export function useBucketSearch(
   isCurrentLocation: () => boolean,
 ) {
   const [state, setState] = React.useState<SearchState | null>(null);
-  const active = React.useRef<{ stopped: boolean } | null>(null);
+  const active = React.useRef<{ lowerQuery: string; stopped: boolean } | null>(null);
 
   React.useEffect(() => () => { active.current = null; }, [isCurrentLocation]);
 
@@ -50,11 +50,33 @@ export function useBucketSearch(
     setState(null);
   }
 
+  // Keep the subscription stable while the query changes. Only matching paths
+  // and folder renames can affect a search, even if a page is still pending.
+  const invalidate = React.useCallback((keys: string[]) => {
+    const request = active.current;
+    if (!request) return;
+    const affected = keys.some((key) => key.startsWith(prefix) && (
+      key.endsWith("/") || key.slice(prefix.length).toLowerCase().includes(request.lowerQuery)
+    ));
+    if (!affected) return;
+    request.stopped = true;
+    setState((previous) => {
+      if (!previous || previous.status === "ready") return previous;
+      // A folder rename reports only its source and destination prefixes.
+      const changed = new Set(keys);
+      const folders = keys.filter((key) => key.endsWith("/"));
+      const files = previous.files.filter(({ key }) =>
+        !changed.has(key) && !folders.some((folder) => key.startsWith(folder)),
+      );
+      return { ...previous, files, status: "changed" };
+    });
+  }, [prefix]);
+
   async function scan(start: SearchState) {
     if (!connectionId || !bucket || !isCurrentLocation()) return;
     const { query } = start;
     const term = query.trim();
-    const request = { stopped: false };
+    const request = { lowerQuery: term.toLowerCase(), stopped: false };
     active.current = request;
     const current = () => active.current === request && !request.stopped && isCurrentLocation();
     const matches = new Map(start.files.map((file) => [file.key, file]));
@@ -95,7 +117,7 @@ export function useBucketSearch(
   }
 
   return {
-    state, edit, start, close, cancel,
+    state, edit, start, close, cancel, invalidate,
     resume: () => state && scan(state),
     // Reset visible rows during render. The location effect revokes the request.
     resetForNavigation: () => setState(null),
@@ -112,6 +134,7 @@ const emptyMessages = {
   cancelled: { title: "Search stopped" },
   complete: { title: "No matching files", description: "Try a different name or path." },
   error: { title: "Couldn’t finish the search" },
+  changed: { title: "Search results out of date" },
 };
 
 export function SearchEmptyState({ status }: { status: SearchState["status"] }) {
@@ -160,6 +183,7 @@ export function SearchStatus({ scope, search, onAction, onClose }: {
         </Button>
       </div>
       {status === "error" && <span role="alert" className="w-full max-h-20 overflow-auto break-all text-red-500">{search.error}</span>}
+      {status === "changed" && <span role="status" className="w-full">Files changed. Search again to refresh results.</span>}
     </div>
   );
 }

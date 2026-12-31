@@ -353,7 +353,7 @@ export default function ObjectBrowser() {
   const [filter, setFilter] = React.useState("");
   const searchInput = React.useRef<HTMLInputElement>(null);
   const bucketSearch = useBucketSearch(connId, bucket, prefix, isCurrentLocation);
-  const { state: search } = bucketSearch;
+  const { state: search, invalidate: invalidateSearch } = bucketSearch;
   const searchFiles = search?.files;
   const fileGroups = React.useMemo(
     () => searchFiles ? [searchFiles] : Object.values(expanded).map((page) => page.files),
@@ -491,11 +491,12 @@ export default function ObjectBrowser() {
     if (!isCurrentLocation()) return;
     setContextMenu(null);
     invalidateTypes(keys);
+    invalidateSearch(keys);
     setFolderSizes((sizes) => Object.fromEntries(
       Object.entries(sizes).filter(([folder]) => !keys.some((key) => key.startsWith(folder))),
     ));
     refresh(keys);
-  }, [invalidateTypes, isCurrentLocation, refresh]);
+  }, [invalidateSearch, invalidateTypes, isCurrentLocation, refresh]);
   useTransferRefresh(connId, bucket, prefix, softRefresh);
 
   // ── Derived ────────────────────────────────────────────────────────────────
