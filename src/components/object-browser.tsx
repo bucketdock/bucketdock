@@ -43,10 +43,10 @@ import {
 } from "@/lib/tauri";
 import { useAppStore } from "@/store/app-store";
 import { useTransfersStore } from "@/store/transfers-store";
-import { preferences } from "@/lib/preferences";
 import { newBatchId, usableEtag } from "@/lib/transfer-plan";
 import { useObjectListings, useTransferRefresh, type ListingState } from "./use-object-listings";
 import { SearchEmptyState, SearchStatus, useBucketSearch } from "./bucket-search";
+import { ACTIONS_COL_WIDTH, CHECKBOX_COL_WIDTH, useObjectColumns, type SortKey } from "./use-object-columns";
 import { useVisibleTypes } from "./use-visible-types";
 import ConnectionFormModal from "./connection-form-modal";
 import CopyToModal from "@/components/copy-to-modal";
@@ -138,62 +138,6 @@ export function folderDisplayName(
   return folderKey.slice(parentPrefix.length).replace(/\/$/, "");
 }
 
-// ── Table column resizing ────────────────────────────────────────────────────
-// Persisted widths (pixels) for sortable table columns. We keep one user-wide
-// value per column so the object browser remembers layout adjustments.
-const CHECKBOX_COL_WIDTH = 44;
-const ACTIONS_COL_WIDTH = 36;
-
-const COLUMN_WIDTH_DEFAULTS: Record<SortKey, number> = {
-  name: 360,
-  type: 140,
-  storage: 140,
-  size: 110,
-  modified: 170,
-};
-
-const COLUMN_WIDTH_MIN: Record<SortKey, number> = {
-  name: 160,
-  type: 90,
-  storage: 96,
-  size: 84,
-  modified: 120,
-};
-
-const COLUMN_WIDTH_MAX: Record<SortKey, number> = {
-  name: 900,
-  type: 420,
-  storage: 420,
-  size: 260,
-  modified: 320,
-};
-
-const COLUMN_WIDTH_STORAGE_KEYS: Record<SortKey, string> = {
-  name: "bucketdock.objectBrowser.nameColWidth",
-  type: "bucketdock.objectBrowser.typeColWidth",
-  storage: "bucketdock.objectBrowser.storageColWidth",
-  size: "bucketdock.objectBrowser.sizeColWidth",
-  modified: "bucketdock.objectBrowser.modifiedColWidth",
-};
-
-function clampColumnWidth(col: SortKey, n: number): number {
-  return Math.min(COLUMN_WIDTH_MAX[col], Math.max(COLUMN_WIDTH_MIN[col], n));
-}
-
-function readStoredColumnWidths(): Record<SortKey, number> {
-  const fallback = { ...COLUMN_WIDTH_DEFAULTS };
-
-  const cols: SortKey[] = ["name", "type", "storage", "size", "modified"];
-  for (const col of cols) {
-    const raw = preferences.getItem(COLUMN_WIDTH_STORAGE_KEYS[col]);
-    const n = raw ? Number.parseInt(raw, 10) : NaN;
-    fallback[col] = Number.isFinite(n)
-      ? clampColumnWidth(col, n)
-      : COLUMN_WIDTH_DEFAULTS[col];
-  }
-  return fallback;
-}
-
 /**
  * Renders a single-line name that truncates with an ellipsis when it overflows
  * its cell, and reveals the full value in an app-themed tooltip on hover —
@@ -238,7 +182,6 @@ type ModalState =
   | { type: "copyTo"; keys: string[]; mode: "copy" | "move" }
   | null;
 
-type SortKey = "name" | "type" | "storage" | "size" | "modified";
 type SortDir = "asc" | "desc";
 
 interface ContextMenuInfo {
@@ -258,7 +201,6 @@ function SortableHeader({
   onSort,
   align,
   width,
-  style,
   onResizeStart,
 }: {
   label: string;
@@ -267,8 +209,7 @@ function SortableHeader({
   sortDir: SortDir;
   onSort: (k: SortKey) => void;
   align: "left" | "right";
-  width?: string;
-  style?: React.CSSProperties;
+  width: number;
   onResizeStart?: (e: React.MouseEvent) => void;
 }) {
   const active = sortKey === col;
@@ -277,9 +218,8 @@ function SortableHeader({
       className={cn(
         "relative px-3 py-2 font-medium text-neutral-500 text-xs cursor-pointer select-none",
         align === "left" ? "text-left" : "text-right",
-        width,
       )}
-      style={style}
+      style={{ width }}
       onClick={() => onSort(col)}
     >
       <span
@@ -372,8 +312,11 @@ export default function ObjectBrowser() {
   );
   const [sortKey, setSortKey] = React.useState<SortKey>("name");
   const [sortDir, setSortDir] = React.useState<SortDir>("asc");
+  const {
+    measurePane, columns, columnWidths, resizeColumn, showType, showStorage, showModified,
+  } = useObjectColumns();
   const { typeLabel, invalidate: invalidateTypes } = useVisibleTypes(
-    containerRef, connId, bucket, fileGroups, filter, isCurrentLocation,
+    containerRef, connId, bucket, fileGroups, filter, isCurrentLocation, showType || sortKey === "type",
   );
 
   // ── Folder size state ─────────────────────────────────────────────────────
@@ -389,56 +332,14 @@ export default function ObjectBrowser() {
     Record<string, FolderSize>
   >({});
 
-  // ── Column widths ─────────────────────────────────────────────────────────
-  const [columnWidths, setColumnWidths] = React.useState<
-    Record<SortKey, number>
-  >(() => readStoredColumnWidths());
-  React.useEffect(() => {
-    const cols: SortKey[] = ["name", "type", "storage", "size", "modified"];
-    for (const col of cols) {
-      preferences.setItem(
-        COLUMN_WIDTH_STORAGE_KEYS[col],
-        String(columnWidths[col]),
-      );
+  function sortBy(col: SortKey) {
+    if (sortKey === col) {
+      setSortDir(sortDir === "asc" ? "desc" : "asc");
+    } else {
+      setSortKey(col);
+      setSortDir(col === "size" || col === "modified" ? "desc" : "asc");
     }
-  }, [columnWidths]);
-  const resizeStateRef = React.useRef<{
-    col: SortKey;
-    startX: number;
-    startW: number;
-  } | null>(null);
-  const onColumnResizeStart = React.useCallback(
-    (col: SortKey) => (e: React.MouseEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      resizeStateRef.current = {
-        col,
-        startX: e.clientX,
-        startW: columnWidths[col],
-      };
-      const onMove = (ev: MouseEvent) => {
-        const st = resizeStateRef.current;
-        if (!st) return;
-        const next = clampColumnWidth(
-          st.col,
-          st.startW + (ev.clientX - st.startX),
-        );
-        setColumnWidths((prev) => ({ ...prev, [st.col]: next }));
-      };
-      const onUp = () => {
-        resizeStateRef.current = null;
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-    },
-    [columnWidths],
-  );
+  }
 
   const listingContext = JSON.stringify([connId, bucket, prefix]);
   const [previousContext, setPreviousContext] = React.useState<string | null>(null);
@@ -1290,7 +1191,10 @@ export default function ObjectBrowser() {
   // the disclosure-triangle behaviour of Finder's list view. Depth 0 is the
   // current `prefix`; each nested level adds 16px of name-cell indent.
 
-  const indentPx = (depth: number) => ({ paddingLeft: `${depth * 16}px` });
+  // Reserve room for the disclosure button, icon and a readable name.
+  const indentPx = (depth: number) => ({
+    paddingLeft: Math.min(depth * 16, columnWidths.name - 120),
+  });
 
   const renderFolderRow = (
     folder: string,
@@ -1377,10 +1281,12 @@ export default function ObjectBrowser() {
               )}
             </div>
           </td>
-          <td className="px-3 py-1 text-neutral-400 dark:text-neutral-500 whitespace-nowrap">
-            Folder
-          </td>
-          <td className="px-3 py-1 text-neutral-400 whitespace-nowrap">—</td>
+          {showType && (
+            <td className="px-3 py-1 text-neutral-400 dark:text-neutral-500 whitespace-nowrap">
+              Folder
+            </td>
+          )}
+          {showStorage && <td className="px-3 py-1 text-neutral-400 whitespace-nowrap">—</td>}
           <td
             className="px-3 py-1 text-right text-neutral-400 dark:text-neutral-500 tabular-nums whitespace-nowrap"
             onDoubleClick={(e) => e.stopPropagation()}
@@ -1415,9 +1321,7 @@ export default function ObjectBrowser() {
               );
             })()}
           </td>
-          <td className="px-3 py-1 text-right text-neutral-400 whitespace-nowrap">
-            —
-          </td>
+          {showModified && <td className="px-3 py-1 text-right text-neutral-400 whitespace-nowrap">—</td>}
           <td
             className="px-1.5 py-1 text-right"
             style={{ width: ACTIONS_COL_WIDTH }}
@@ -1505,27 +1409,33 @@ export default function ObjectBrowser() {
             ) : <TruncatedName>{displayName}</TruncatedName>}
           </div>
         </td>
-        <td className="px-3 py-1 text-neutral-400 dark:text-neutral-500 truncate whitespace-nowrap">
-          {typeLabel(file)}
-        </td>
-        <td className="px-3 py-1 text-neutral-400 dark:text-neutral-500 truncate whitespace-nowrap">
-          {file.storage_class ?? <span className="text-neutral-400">—</span>}
-        </td>
+        {showType && (
+          <td className="px-3 py-1 text-neutral-400 dark:text-neutral-500 truncate whitespace-nowrap">
+            {typeLabel(file)}
+          </td>
+        )}
+        {showStorage && (
+          <td className="px-3 py-1 text-neutral-400 dark:text-neutral-500 truncate whitespace-nowrap">
+            {file.storage_class ?? <span className="text-neutral-400">—</span>}
+          </td>
+        )}
         <td className="px-3 py-1 text-right text-neutral-400 dark:text-neutral-500 tabular-nums whitespace-nowrap">
           {formatSize(file.size)}
         </td>
-        <td className="px-3 py-1 text-right text-neutral-400 dark:text-neutral-500 tabular-nums whitespace-nowrap">
-          {modDate ? (
-            <Tooltip
-              content={`${format(modDate, "yyyy-MM-dd HH:mm:ss")} · ${formatDistanceToNow(modDate, { addSuffix: true })}`}
-              side="left"
-            >
-              <span>{shortDate(modDate)}</span>
-            </Tooltip>
-          ) : (
-            <span className="text-neutral-400">—</span>
-          )}
-        </td>
+        {showModified && (
+          <td className="px-3 py-1 text-right text-neutral-400 dark:text-neutral-500 tabular-nums whitespace-nowrap">
+            {modDate ? (
+              <Tooltip
+                content={`${format(modDate, "yyyy-MM-dd HH:mm:ss")} · ${formatDistanceToNow(modDate, { addSuffix: true })}`}
+                side="left"
+              >
+                <span>{shortDate(modDate)}</span>
+              </Tooltip>
+            ) : (
+              <span className="text-neutral-400">—</span>
+            )}
+          </td>
+        )}
         <td
           className="px-1.5 py-1 text-right"
           style={{ width: ACTIONS_COL_WIDTH }}
@@ -1587,7 +1497,7 @@ export default function ObjectBrowser() {
         {(controls || empty) && (
           <tr>
             <td />
-            <td colSpan={6} className="px-3 py-1 text-xs text-neutral-500">
+            <td colSpan={columns.length + 1} className="px-3 py-1 text-xs text-neutral-500">
               <div style={indentPx(depth)}>
                 {empty && (filtering || page.next_continuation_token ? "No matches" : "Empty")}
                 {controls}
@@ -1944,7 +1854,7 @@ export default function ObjectBrowser() {
       )}
 
       {/* ── Body ── */}
-      <div key={search ? "search" : "browse"} className="flex-1 min-h-0 overflow-auto">
+      <div ref={measurePane} key={search ? "search" : "browse"} className="flex-1 min-h-0 overflow-auto">
         {/*
           Only show the skeleton when we don't have any rows to show yet —
           a refresh on top of an already-populated table keeps the existing
@@ -1962,36 +1872,15 @@ export default function ObjectBrowser() {
             <thead>
               <tr className="border-b border-black/8 dark:border-white/8">
                 <th className="py-2" style={{ width: CHECKBOX_COL_WIDTH }} />
-                <th
-                  className="text-left px-3 py-2 font-medium text-neutral-500 text-xs"
-                  style={{ width: columnWidths.name }}
-                >
-                  Name
-                </th>
-                <th
-                  className="text-left px-3 py-2 font-medium text-neutral-500 text-xs"
-                  style={{ width: columnWidths.type }}
-                >
-                  Type
-                </th>
-                <th
-                  className="text-left px-3 py-2 font-medium text-neutral-500 text-xs"
-                  style={{ width: columnWidths.storage }}
-                >
-                  Storage
-                </th>
-                <th
-                  className="text-right px-3 py-2 font-medium text-neutral-500 text-xs"
-                  style={{ width: columnWidths.size }}
-                >
-                  Size
-                </th>
-                <th
-                  className="text-right px-3 py-2 font-medium text-neutral-500 text-xs"
-                  style={{ width: columnWidths.modified }}
-                >
-                  Modified
-                </th>
+                {columns.map(({ key, label, align }) => (
+                  <th
+                    key={key}
+                    className="px-3 py-2 font-medium text-neutral-500 text-xs"
+                    style={{ width: columnWidths[key], textAlign: align }}
+                  >
+                    {label}
+                  </th>
+                ))}
                 <th style={{ width: ACTIONS_COL_WIDTH }} />
               </tr>
             </thead>
@@ -2006,21 +1895,19 @@ export default function ObjectBrowser() {
                   </td>
                   <td className="px-3 py-1">
                     <Skeleton
-                      className={cn("h-4", i % 2 === 0 ? "w-52" : "w-36")}
+                      className={cn("h-4 max-w-full", i % 2 === 0 ? "w-52" : "w-36")}
                     />
                   </td>
-                  <td className="px-3 py-1">
-                    <Skeleton className="h-4 w-10" />
-                  </td>
-                  <td className="px-3 py-1">
-                    <Skeleton className="h-4 w-16" />
-                  </td>
+                  {showType && <td className="px-3 py-1"><Skeleton className="h-4 w-10" /></td>}
+                  {showStorage && <td className="px-3 py-1"><Skeleton className="h-4 w-16" /></td>}
                   <td className="px-3 py-1 text-right">
                     <Skeleton className="h-4 w-16 ml-auto" />
                   </td>
-                  <td className="px-3 py-1 text-right">
-                    <Skeleton className="h-4 w-24 ml-auto" />
-                  </td>
+                  {showModified && (
+                    <td className="px-3 py-1 text-right">
+                      <Skeleton className="h-4 w-24 ml-auto" />
+                    </td>
+                  )}
                   <td />
                 </tr>
               ))}
@@ -2075,91 +1962,19 @@ export default function ObjectBrowser() {
                     title={filtering ? "Select matching files in loaded rows" : "Select loaded items in this folder"}
                   />
                 </th>
-                <SortableHeader
-                  label="Name"
-                  col="name"
-                  sortKey={sortKey}
-                  sortDir={sortDir}
-                  onSort={(k) => {
-                    if (sortKey === k)
-                      setSortDir(sortDir === "asc" ? "desc" : "asc");
-                    else {
-                      setSortKey(k);
-                      setSortDir("asc");
-                    }
-                  }}
-                  align="left"
-                  style={{ width: columnWidths.name }}
-                  onResizeStart={onColumnResizeStart("name")}
-                />
-                <SortableHeader
-                  label="Type"
-                  col="type"
-                  sortKey={sortKey}
-                  sortDir={sortDir}
-                  onSort={(k) => {
-                    if (sortKey === k)
-                      setSortDir(sortDir === "asc" ? "desc" : "asc");
-                    else {
-                      setSortKey(k);
-                      setSortDir("asc");
-                    }
-                  }}
-                  align="left"
-                  style={{ width: columnWidths.type }}
-                  onResizeStart={onColumnResizeStart("type")}
-                />
-                <SortableHeader
-                  label="Storage"
-                  col="storage"
-                  sortKey={sortKey}
-                  sortDir={sortDir}
-                  onSort={(k) => {
-                    if (sortKey === k)
-                      setSortDir(sortDir === "asc" ? "desc" : "asc");
-                    else {
-                      setSortKey(k);
-                      setSortDir("asc");
-                    }
-                  }}
-                  align="left"
-                  style={{ width: columnWidths.storage }}
-                  onResizeStart={onColumnResizeStart("storage")}
-                />
-                <SortableHeader
-                  label="Size"
-                  col="size"
-                  sortKey={sortKey}
-                  sortDir={sortDir}
-                  onSort={(k) => {
-                    if (sortKey === k)
-                      setSortDir(sortDir === "asc" ? "desc" : "asc");
-                    else {
-                      setSortKey(k);
-                      setSortDir("desc");
-                    }
-                  }}
-                  align="right"
-                  style={{ width: columnWidths.size }}
-                  onResizeStart={onColumnResizeStart("size")}
-                />
-                <SortableHeader
-                  label="Modified"
-                  col="modified"
-                  sortKey={sortKey}
-                  sortDir={sortDir}
-                  onSort={(k) => {
-                    if (sortKey === k)
-                      setSortDir(sortDir === "asc" ? "desc" : "asc");
-                    else {
-                      setSortKey(k);
-                      setSortDir("desc");
-                    }
-                  }}
-                  align="right"
-                  style={{ width: columnWidths.modified }}
-                  onResizeStart={onColumnResizeStart("modified")}
-                />
+                {columns.map(({ key, label, align }, index) => (
+                  <SortableHeader
+                    key={key}
+                    col={key}
+                    label={label}
+                    align={align}
+                    width={columnWidths[key]}
+                    sortKey={sortKey}
+                    sortDir={sortDir}
+                    onSort={sortBy}
+                    onResizeStart={index < columns.length - 1 ? (e) => resizeColumn(e, index) : undefined}
+                  />
+                ))}
                 <th style={{ width: ACTIONS_COL_WIDTH }} />
               </tr>
             </thead>

@@ -23,6 +23,7 @@ export function useVisibleTypes(
   fileGroups: ObjectInfo[][],
   filter: string,
   isCurrentLocation: () => boolean,
+  enabled: boolean,
 ) {
   const [cache, setCache] = React.useState(new Map<string, CachedType>());
   const pending = React.useRef(new Map<string, { file: ObjectInfo }>());
@@ -53,7 +54,7 @@ export function useVisibleTypes(
   }, []);
 
   React.useEffect(() => {
-    if (!isTauri() || !connectionId || !bucket || !container.current ||
+    if (!enabled || !isTauri() || !connectionId || !bucket || !container.current ||
         typeof IntersectionObserver === "undefined") return;
     const files = new Map<string, ObjectInfo>();
     for (const group of fileGroups) {
@@ -98,7 +99,7 @@ export function useVisibleTypes(
       active = false;
       observer.disconnect();
     };
-  }, [container, connectionId, bucket, fileGroups, filter, isCurrentLocation]);
+  }, [enabled, container, connectionId, bucket, fileGroups, filter, isCurrentLocation]);
 
   const typeLabel = React.useCallback((file: ObjectInfo) => {
     const cached = cache.get(file.key);

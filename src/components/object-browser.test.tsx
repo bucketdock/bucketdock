@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, onTestFinished } from "vitest";
 import {
   act,
   fireEvent,
@@ -962,6 +962,12 @@ describe("ObjectBrowser context menu", () => {
   });
 });
 
+function mockPaneWidth(pixels: number) {
+  const width = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(pixels);
+  onTestFinished(() => width.mockRestore());
+  return width;
+}
+
 describe("ObjectBrowser header bulk actions", () => {
   it("shows selection actions disabled in the three-dots menu when nothing is selected", async () => {
     const user = userEvent.setup();
@@ -1384,60 +1390,155 @@ describe("ObjectBrowser folder size dash click", () => {
   });
 });
 
-describe("ObjectBrowser Name column resizing", () => {
-  it("persists resized Name column width in localStorage", async () => {
+describe("ObjectBrowser adaptive columns", () => {
+  it("keeps actions visible as Storage, Type and Modified drop out without losing saved widths", async () => {
+    const width = mockPaneWidth(926);
+    let resize!: () => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private measure: () => void) {}
+      observe(node: HTMLElement) {
+        if (node.classList.contains("overflow-auto")) resize = this.measure;
+      }
+      disconnect() {}
+    });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    render(<ObjectBrowser />);
+    fireEvent.click(await screen.findByTestId("disclosure-photos/"));
+    await screen.findByText("cover.jpg");
+    const nameWidth = screen.getByText("Name").closest("th")!.style.width;
+    fireEvent.mouseDown(screen.getByLabelText("Resize Type column"), { clientX: 300 });
+    fireEvent.mouseMove(window, { clientX: 310 });
+    fireEvent.mouseUp(window);
+    expect(screen.getByText("Name").closest("th")).toHaveStyle({ width: nameWidth });
+    expect(screen.getByText("Type").closest("th")).toHaveStyle({ width: "150px" });
+    expect(screen.getByText("Storage").closest("th")).toHaveStyle({ width: "130px" });
+
+    for (const available of [926, 760, 626, 366, 1166]) {
+      width.mockReturnValue(available);
+      act(() => resize());
+      const headers = screen.getAllByRole("columnheader");
+      const total = headers.reduce((sum, header) => sum + parseInt(header.style.width), 0);
+      expect(total).toBe(available);
+      expect(!!screen.queryByText("Storage")).toBe(available >= 840);
+      expect(!!screen.queryByText("Type")).toBe(available >= 700);
+      expect(!!screen.queryByText("Modified")).toBe(available >= 520);
+      for (const row of screen.getAllByRole("row").slice(1)) {
+        expect(within(row).getAllByRole("cell")).toHaveLength(headers.length);
+        expect(within(row).getByLabelText("Actions")).toBeVisible();
+      }
+    }
+    expect(screen.getByText("Type").closest("th")).toHaveStyle({ width: "150px" });
+    expect(localStorage.getItem("bucketdock.objectBrowser.typeColWidth")).toBe("150");
+    expect(localStorage.getItem("bucketdock.objectBrowser.nameColWidth")).toBeNull();
+  });
+
+  it("drags past a column already at its minimum after fitting oversized preferences", async () => {
+    mockPaneWidth(840);
+    localStorage.setItem("bucketdock.objectBrowser.typeColWidth", "420");
+    localStorage.setItem("bucketdock.objectBrowser.storageColWidth", "420");
+    render(<ObjectBrowser />);
+    await screen.findByText("report.pdf");
+    const headers = screen.getAllByRole("columnheader");
+    expect(headers.reduce((sum, header) => sum + parseInt(header.style.width), 0)).toBe(840);
+    expect(localStorage.getItem("bucketdock.objectBrowser.typeColWidth")).toBe("420");
+    const divider = screen.getByLabelText("Resize Name column");
+    fireEvent.mouseDown(divider, { clientX: 204 });
+    fireEvent.mouseMove(window, { clientX: 214 });
+    fireEvent.mouseUp(window);
+    expect(screen.getByText("Name").closest("th")).toHaveStyle({ width: "170px" });
+    expect(screen.getByText("Type").closest("th")).toHaveStyle({ width: "90px" });
+    expect(screen.getByText("Storage").closest("th")).toHaveStyle({ width: "220px" });
+  });
+
+  it("leaves space for the names of deeply nested rows in the narrowest pane", async () => {
+    mockPaneWidth(366);
+    listObjectsMock.mockImplementation(async (_connection, _bucket, prefix: string) => ({
+      folders: [prefix + "next/"],
+      files: prefix === "next/".repeat(7) ? [{ key: prefix + "leaf.txt", size: 12 }] : [],
+    }));
+    render(<ObjectBrowser />);
+    for (let depth = 1; depth <= 7; depth++) {
+      fireEvent.click(await screen.findByTestId("disclosure-" + "next/".repeat(depth)));
+    }
+    const leaf = await screen.findByText("leaf.txt");
+    const folder = screen.getByTestId("disclosure-" + "next/".repeat(8));
+    for (const row of [leaf, folder]) {
+      const cell = row.closest("td")!;
+      expect(cell.firstElementChild).toHaveStyle({ paddingLeft: "56px" });
+    }
+  });
+
+  it("resizes Name from its actual width on a large display", async () => {
+    mockPaneWidth(1840);
+    render(<ObjectBrowser />);
+    await screen.findByText("report.pdf");
+    const name = screen.getByText("Name").closest("th");
+    expect(name).toHaveStyle({ width: "1200px" });
+    fireEvent.mouseDown(screen.getByLabelText("Resize Name column"), { clientX: 1244 });
+    fireEvent.mouseMove(window, { clientX: 1264 });
+    fireEvent.mouseUp(window);
+    expect(name).toHaveStyle({ width: "1220px" });
+    expect(localStorage.getItem("bucketdock.objectBrowser.nameColWidth")).toBe("1220");
+  });
+
+  it("fits a saved wide Name column in a narrow pane without losing its preference", async () => {
+    const width = mockPaneWidth(626);
+    const key = "bucketdock.objectBrowser.nameColWidth";
+    localStorage.setItem(key, "480");
+    const { unmount } = render(<ObjectBrowser />);
+    await screen.findByText("report.pdf");
+    const headers = screen.getAllByRole("columnheader");
+    expect(headers.reduce((sum, header) => sum + parseInt(header.style.width), 0)).toBe(626);
+    unmount();
+    width.mockReturnValue(1166);
+    render(<ObjectBrowser />);
+    await screen.findByText("report.pdf");
+    expect(screen.getByText("Name").closest("th")).toHaveStyle({ width: "480px" });
+  });
+
+  it("does not request Content-Type when the Type column is hidden", async () => {
+    mockPaneWidth(626);
+    isTauriMock.mockReturnValue(true);
+    const observe = vi.fn();
+    vi.stubGlobal("IntersectionObserver", class {
+      observe = observe;
+      disconnect() {}
+    });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    render(<ObjectBrowser />);
+    await screen.findByText("report.pdf");
+    expect(screen.queryByText("Type")).toBeNull();
+    expect(observe).not.toHaveBeenCalled();
+  });
+
+  it("ends a resize and remembers the width when the window loses focus", async () => {
     render(<ObjectBrowser />);
     await screen.findByText("report.pdf");
 
     const resizeHandle = screen.getByLabelText("Resize Name column");
     fireEvent.mouseDown(resizeHandle, { clientX: 300 });
     fireEvent.mouseMove(window, { clientX: 420 });
-    fireEvent.mouseUp(window);
+    fireEvent.blur(window);
+    fireEvent.mouseMove(window, { clientX: 310 });
 
-    const stored = window.localStorage.getItem(
-      "bucketdock.objectBrowser.nameColWidth",
-    );
-    expect(stored).not.toBeNull();
-    expect(Number(stored)).toBeGreaterThan(360);
+    expect(document.body.style.cursor).toBe("");
+    expect(screen.getByText("Name").closest("th")).toHaveStyle({ width: "480px" });
+    expect(localStorage.getItem("bucketdock.objectBrowser.nameColWidth")).toBe("480");
   });
 
-  it("persists resized Type/Storage/Size/Modified column widths", async () => {
+  it.each([
+    ["Type", "type", "storage", 150, 130],
+    ["Storage", "storage", "size", 150, 100],
+    ["Size", "size", "modified", 120, 160],
+  ])("persists the widths on both sides of the %s divider", async (label, left, right, leftWidth, rightWidth) => {
     render(<ObjectBrowser />);
     await screen.findByText("report.pdf");
 
-    const cases = [
-      {
-        label: "Resize Type column",
-        key: "bucketdock.objectBrowser.typeColWidth",
-        baseline: 140,
-      },
-      {
-        label: "Resize Storage column",
-        key: "bucketdock.objectBrowser.storageColWidth",
-        baseline: 140,
-      },
-      {
-        label: "Resize Size column",
-        key: "bucketdock.objectBrowser.sizeColWidth",
-        baseline: 110,
-      },
-      {
-        label: "Resize Modified column",
-        key: "bucketdock.objectBrowser.modifiedColWidth",
-        baseline: 170,
-      },
-    ] as const;
-
-    for (const c of cases) {
-      const resizeHandle = screen.getByLabelText(c.label);
-      fireEvent.mouseDown(resizeHandle, { clientX: 200 });
-      fireEvent.mouseMove(window, { clientX: 260 });
-      fireEvent.mouseUp(window);
-
-      const stored = window.localStorage.getItem(c.key);
-      expect(stored).not.toBeNull();
-      expect(Number(stored)).toBeGreaterThan(c.baseline);
-    }
+    fireEvent.mouseDown(screen.getByLabelText(`Resize ${label} column`), { clientX: 200 });
+    fireEvent.mouseMove(window, { clientX: 210 });
+    fireEvent.mouseUp(window);
+    expect(localStorage.getItem(`bucketdock.objectBrowser.${left}ColWidth`)).toBe(String(leftWidth));
+    expect(localStorage.getItem(`bucketdock.objectBrowser.${right}ColWidth`)).toBe(String(rightWidth));
   });
 });
 
