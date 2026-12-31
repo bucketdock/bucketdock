@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.23](https://github.com/bucketdock/bucketdock/compare/v0.1.22...v0.1.23) (2026-12-31)
+
+
+### Features
+
+* adapt object table columns to the available space ([433a55d](https://github.com/bucketdock/bucketdock/commit/433a55da070cec357adb1764bb460d6d343fd7a5))
+* add row selection, keyboard navigation and Space to preview files ([38ef560](https://github.com/bucketdock/bucketdock/commit/38ef560e79010b7364d8a84be746c2eda6b5b75a))
+* preview Copy and Move paths and reconfirm changed destinations ([ac260b9](https://github.com/bucketdock/bucketdock/commit/ac260b93b98f9eed3312d7d79897363bfaf16987))
+* show download and copy actions in the toolbar for selected items ([ffbe3ef](https://github.com/bucketdock/bucketdock/commit/ffbe3eff9a2ad137668504baa9a2b4caa5bd75fa))
+
+
+### Bug Fixes
+
+* keep keyboard focus in the object browser after ⌘[ and ⌘] ([07344a6](https://github.com/bucketdock/bucketdock/commit/07344a680c90c4e236b4a22e9a08182d32d39a0b))
+
+
+### Documentation
+
+* clarify credential storage, data handling and security reporting ([e872ebd](https://github.com/bucketdock/bucketdock/commit/e872ebd2587d194b9a92c58b4723d3c1863214a9))
+* explain Copy and Move previews and conflict handling ([b3181b3](https://github.com/bucketdock/bucketdock/commit/b3181b3c9b8ce0bd91419230f870c876676bfe17))
+* update the README for connection setup, browsing and transfers ([fb5ce42](https://github.com/bucketdock/bucketdock/commit/fb5ce42792d15fc8f63ac63d26d68c1facb00b7e))
+
 ## [0.1.22](https://github.com/bucketdock/bucketdock/compare/v0.1.21...v0.1.22) (2026-12-31)
 
 
