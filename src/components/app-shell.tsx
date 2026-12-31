@@ -1,9 +1,13 @@
 "use client";
 
 import * as React from "react";
+import { Cloud, Plus } from "lucide-react";
+import ConnectionFormModal from "./connection-form-modal";
 import ConnectionsSidebar from "./connections-sidebar";
 import ObjectBrowser from "./object-browser";
 import TransferQueue from "./transfer-queue";
+import { Button } from "./ui/button";
+import { EmptyState } from "./ui/empty-state";
 import { isTauri, listConnections } from "@/lib/tauri";
 import { useAppStore } from "@/store/app-store";
 import { useHydrated } from "@/lib/use-hydrated";
@@ -27,6 +31,10 @@ function readSidebarWidth(): number {
 
 export default function AppShell() {
   const setConnections = useAppStore((s) => s.setConnections);
+  const hasConnections = useAppStore((s) => s.connections.length > 0);
+  const [loadState, setLoadState] = React.useState<"loading" | "ready" | "failed">("loading");
+  const [addOpen, setAddOpen] = React.useState(false);
+  const openAddConnection = React.useCallback(() => setAddOpen(true), []);
   const hydrated = useHydrated();
   const [resizedWidth, setSidebarWidth] = React.useState<number | null>(null);
   const sidebarWidth = resizedWidth ?? (hydrated ? readSidebarWidth() : SIDEBAR_DEFAULT);
@@ -34,11 +42,17 @@ export default function AppShell() {
 
   React.useEffect(() => {
     if (!isTauri()) return;
+    let active = true;
     listConnections()
-      .then(setConnections)
+      .then((connections) => {
+        if (!active) return;
+        setConnections(connections);
+        setLoadState("ready");
+      })
       .catch(() => {
-        /* silently ignore */
+        if (active) setLoadState("failed");
       });
+    return () => { active = false; };
   }, [setConnections]);
 
   // Drag handler
@@ -68,6 +82,30 @@ export default function AppShell() {
     };
   }, [dragging, sidebarWidth]);
 
+  let content;
+  if (hasConnections) {
+    content = <ObjectBrowser />;
+  } else if (!hydrated || (isTauri() && loadState === "loading")) {
+    content = <EmptyState className="h-full" title="Loading connections…" />;
+  } else if (loadState === "failed") {
+    content = <EmptyState className="h-full" title="Couldn’t load connections" />;
+  } else {
+    content = (
+      <EmptyState
+        className="h-full"
+        icon={<Cloud className="size-10 text-accent" strokeWidth={1.5} />}
+        title="Connect your storage"
+        description="Browse files in Amazon S3, Cloudflare R2, Hetzner, or another S3-compatible service."
+        action={
+          <Button onClick={openAddConnection}>
+            <Plus className="size-4" />
+            Add Connection
+          </Button>
+        }
+      />
+    );
+  }
+
   return (
     <div className="flex flex-col h-full bg-[var(--background)]">
       {/* Titlebar — provides the macOS traffic-light gutter and is the
@@ -94,7 +132,7 @@ export default function AppShell() {
           className="shrink-0 flex flex-col bg-white/60 dark:bg-neutral-900/60 backdrop-blur-xl border-r border-black/10 dark:border-white/10 overflow-y-auto"
         >
           <div data-slot="connections-sidebar">
-            <ConnectionsSidebar />
+            <ConnectionsSidebar onAddConnection={openAddConnection} />
           </div>
         </aside>
 
@@ -124,10 +162,11 @@ export default function AppShell() {
 
         {/* Content */}
         <main className="flex-1 min-w-0 overflow-hidden">
-          <ObjectBrowser />
+          {content}
         </main>
       </div>
       <TransferQueue />
+      <ConnectionFormModal open={addOpen} onClose={() => setAddOpen(false)} />
     </div>
   );
 }

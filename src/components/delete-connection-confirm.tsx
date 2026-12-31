@@ -6,7 +6,7 @@ import { Modal } from '@/components/ui/modal';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import { deleteConnection, type Connection } from '@/lib/tauri';
-import { useConnectionInTransfer } from '@/store/transfers-store';
+import { useConnectionInTransfer, useTransfersStore } from '@/store/transfers-store';
 import { useAppStore } from '@/store/app-store';
 
 interface Props {
@@ -25,6 +25,10 @@ export default function DeleteConnectionConfirm({ open, onClose, connection }: P
     try {
       await deleteConnection(connection.id);
       useAppStore.getState().removeConnectionLocal(connection.id);
+      // Keep transfer history from covering the first connection button.
+      if (useAppStore.getState().connections.length === 0) {
+        useTransfersStore.getState().setOpen(false);
+      }
       toast.success(`"${connection.name}" deleted`);
       onClose();
     } catch (err: unknown) {

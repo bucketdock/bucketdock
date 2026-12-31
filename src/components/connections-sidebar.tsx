@@ -15,7 +15,6 @@ import {
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyState } from "@/components/ui/empty-state";
 import {
   ContextMenu,
   type ContextMenuItem,
@@ -35,13 +34,12 @@ function ProviderIcon({ provider }: { provider: string }) {
   return <Server className="w-3.5 h-3.5 shrink-0" />;
 }
 
-export default function ConnectionsSidebar() {
+export default function ConnectionsSidebar({ onAddConnection }: { onAddConnection: () => void }) {
   const connections = useAppStore((s) => s.connections);
   const selectedConnectionId = useAppStore((s) => s.selectedConnectionId);
   const selectedBucket = useAppStore((s) => s.selectedBucket);
   const buckets = useAppStore((s) => s.buckets);
 
-  const [addOpen, setAddOpen] = React.useState(false);
   const [editConn, setEditConn] = React.useState<Connection | null>(null);
   const [deleteConn, setDeleteConn] = React.useState<Connection | null>(null);
   const [contextMenu, setContextMenu] = React.useState<{
@@ -63,7 +61,7 @@ export default function ConnectionsSidebar() {
       if (!alive) return;
       unlisten = await listen<string>("menu://action", (event) => {
         if (event.payload === "file:new_connection" && !document.querySelector('[role="dialog"]')) {
-          setAddOpen(true);
+          onAddConnection();
         }
       });
     })();
@@ -71,7 +69,7 @@ export default function ConnectionsSidebar() {
       alive = false;
       unlisten?.();
     };
-  }, []);
+  }, [onAddConnection]);
 
   React.useEffect(() => {
     if (!selectedConnection || useAppStore.getState().buckets[selectedConnection.id]) return;
@@ -162,7 +160,7 @@ export default function ConnectionsSidebar() {
         <Button
           variant="ghost"
           size="icon"
-          onClick={() => setAddOpen(true)}
+          onClick={onAddConnection}
           aria-label="Add connection"
         >
           <Plus className="w-4 h-4" />
@@ -172,11 +170,9 @@ export default function ConnectionsSidebar() {
       {/* Connection list */}
       <div className="py-1">
         {connections.length === 0 ? (
-          <EmptyState
-            title="No connections yet."
-            description="Click + to add one."
-            className="py-12"
-          />
+          <p className="px-3 py-4 text-center text-xs text-neutral-500 dark:text-neutral-400">
+            Saved connections appear here.
+          </p>
         ) : (
           connections.map((conn) => {
             const isSelected = conn.id === selectedConnectionId;
@@ -289,7 +285,6 @@ export default function ConnectionsSidebar() {
       />
 
       {/* Modals */}
-      <ConnectionFormModal open={addOpen} onClose={() => setAddOpen(false)} />
       {editConn && (
         <ConnectionFormModal
           open

@@ -81,7 +81,7 @@ describe("ConnectionFormModal", () => {
     testConnectionMock.mockResolvedValueOnce({ buckets: [
       { name: "private", error: "AccessDenied" }, { name: "docs", error: null },
     ] });
-    render(<ConnectionsSidebar />);
+    render(<ConnectionsSidebar onAddConnection={vi.fn()} />);
     const menu = screen.getByRole("button", { name: "Connection actions" });
     await user.click(menu);
     await user.click(screen.getByRole("button", { name: "Test" }));
@@ -107,7 +107,7 @@ describe("ConnectionFormModal", () => {
     useAppStore.setState({ connections: [saved] });
     let finish!: (value: { count: number }) => void;
     testConnectionMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
-    render(<ConnectionsSidebar />);
+    render(<ConnectionsSidebar onAddConnection={vi.fn()} />);
     await user.click(screen.getByRole("button", { name: "Connection actions" }));
     await user.click(screen.getByRole("button", { name: "Test" }));
     act(() => useAppStore.getState().updateConnectionLocal({ ...saved, region: "eu-west-1" }));

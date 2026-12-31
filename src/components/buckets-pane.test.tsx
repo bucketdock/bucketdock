@@ -62,7 +62,7 @@ describe("BucketsPane", () => {
   it("does not substitute another bucket when the restored one is absent", async () => {
     useAppStore.setState({ selectedBucket: "removed", prefix: "old/" });
     listBucketsMock.mockResolvedValueOnce([{ name: "other", creation_date: null }]);
-    render(<><ConnectionsSidebar /><ObjectBrowser /></>);
+    render(<><ConnectionsSidebar onAddConnection={vi.fn()} /><ObjectBrowser /></>);
     expect(await screen.findByTestId("sidebar-bucket-other")).toBeVisible();
     expect(useAppStore.getState().selectedBucket).toBeNull();
     expect(listObjectsMock).not.toHaveBeenCalled();
@@ -71,7 +71,7 @@ describe("BucketsPane", () => {
   it("removes cached sidebar actions after a refresh fails", async () => {
     useAppStore.setState({ buckets: { c1: [{ name: "stale", creation_date: null }] } });
     listBucketsMock.mockRejectedValueOnce(new Error("Temporary listing error"));
-    render(<><ConnectionsSidebar /><BucketsPane connectionId="c1" /></>);
+    render(<><ConnectionsSidebar onAddConnection={vi.fn()} /><BucketsPane connectionId="c1" /></>);
     await userEvent.setup().click(screen.getByRole("button", { name: "Refresh buckets" }));
     expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
     expect(screen.queryByTestId("sidebar-bucket-stale")).not.toBeInTheDocument();
@@ -82,7 +82,7 @@ describe("BucketsPane", () => {
     listBucketsMock.mockImplementationOnce(() => new Promise((resolve) => {
       finish = resolve;
     }));
-    render(<><ConnectionsSidebar /><BucketsPane connectionId="c1" /></>);
+    render(<><ConnectionsSidebar onAddConnection={vi.fn()} /><BucketsPane connectionId="c1" /></>);
     expect(listBucketsMock).toHaveBeenCalledTimes(1);
     await act(async () => { useAppStore.getState().selectConnection("c2"); });
     await act(async () => { finish([{ name: "first-only", creation_date: null }]); });
