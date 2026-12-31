@@ -742,6 +742,27 @@ describe("ObjectBrowser downloads", () => {
 });
 
 describe("ObjectBrowser context menu", () => {
+  it("copies the full folder prefix including its trailing slash", async () => {
+    const user = userEvent.setup();
+    render(<ObjectBrowser />);
+    await user.click(await screen.findByTestId("disclosure-photos/"));
+    const subfolder = await screen.findByText("2024");
+    fireEvent.contextMenu(subfolder);
+    await user.click(screen.getByRole("button", { name: "Copy Object Key" }));
+    expect(await navigator.clipboard.readText()).toBe("photos/2024/");
+    expect(listKeysUnderMock).not.toHaveBeenCalled();
+  });
+
+  it("reports failed clipboard writes without claiming success", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(navigator.clipboard, "writeText").mockRejectedValueOnce(new Error("Denied"));
+    render(<ObjectBrowser />);
+    fireEvent.contextMenu(await screen.findByText("report.pdf"));
+    await user.click(screen.getByRole("button", { name: "Copy Object Key" }));
+    expect(toastErrorMock).toHaveBeenCalledWith("Could not copy to the clipboard.");
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+  });
+
   it("keeps a filtered ancestor navigable without offering whole-folder operations", async () => {
     const user = userEvent.setup();
     render(<ObjectBrowser />);
@@ -1623,6 +1644,23 @@ describe("ObjectBrowser recursive search", () => {
     fireEvent.change(field, { target: { value: query } });
     fireEvent.keyDown(field, { key: "Enter" });
   }
+
+  it("copies the exact search result key without encoding or shortening it", async () => {
+    const user = userEvent.setup();
+    seedStore("photos/");
+    const key = "photos/été//50% + #1.jpg";
+    searchObjectsMock.mockResolvedValueOnce(page([key]));
+    render(<ObjectBrowser />);
+    await screen.findByText("cover.jpg");
+    submit("jpg");
+    const row = await screen.findByText("50% + #1.jpg");
+
+    fireEvent.contextMenu(row);
+    await user.click(screen.getByRole("button", { name: "Copy Object Key" }));
+    expect(await navigator.clipboard.readText()).toBe(key);
+    expect(toastSuccessMock).toHaveBeenCalledWith("Object key copied");
+    expect(searchObjectsMock).toHaveBeenCalledTimes(1);
+  });
 
   it("uses the current scope when Return activates Search with a folder checked", async () => {
     const user = userEvent.setup();

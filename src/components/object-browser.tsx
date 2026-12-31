@@ -5,6 +5,7 @@ import {
   RotateCw,
   FolderPlus,
   Download,
+  Copy,
   Trash2,
   Folder,
   File as FileIcon,
@@ -80,6 +81,15 @@ function formatSize(bytes: number): string {
 
 function fileBasename(path: string): string {
   return path.split("/").filter(Boolean).pop() ?? path;
+}
+
+async function copyToClipboard(text: string, success: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast.success(success);
+  } catch {
+    toast.error("Could not copy to the clipboard.");
+  }
 }
 
 function renameTarget(key: string, value: string) {
@@ -1121,27 +1131,7 @@ export default function ObjectBrowser() {
         icon: <ExternalLink className="w-3.5 h-3.5" />,
         onClick: () => navigateInto(key.slice(prefix.length)),
       });
-      // While filtering, a folder can be visible solely to show a matching
-      // descendant. Its context menu must respect the same scope as Select all.
-      if (filtering) {
-        items.push({
-          label: "Clear filter",
-          onClick: () => {
-            setFilter("");
-            setSelection(new Map());
-            setLastSelected(null);
-          },
-        });
-        return items;
-      }
-      items.push({
-        label: "Folder Size",
-        icon: <Info className="w-3.5 h-3.5" />,
-        onClick: () => calculateFolderSize(key),
-      });
-    }
-
-    if (!isFolder) {
+    } else {
       items.push({
         label: "Preview",
         icon: <Eye className="w-3.5 h-3.5" />,
@@ -1161,6 +1151,34 @@ export default function ObjectBrowser() {
           },
         });
       }
+    }
+
+    // Keep the full key verbatim, including folder slashes and literal percent signs.
+    items.push(
+      {
+        label: "Copy Object Key",
+        icon: <Copy className="w-3.5 h-3.5" />,
+        onClick: () => void copyToClipboard(key, "Object key copied"),
+      },
+    );
+
+    if (isFolder) {
+      // Only offer actions that leave hidden descendants untouched while filtering.
+      if (filtering) {
+        items.push({
+          label: "Clear filter",
+          onClick: () => {
+            setFilter("");
+            clearSelection();
+          },
+        });
+        return items;
+      }
+      items.push({
+        label: "Folder Size",
+        icon: <Info className="w-3.5 h-3.5" />,
+        onClick: () => calculateFolderSize(key),
+      });
     }
 
     items.push({

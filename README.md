@@ -63,6 +63,12 @@ Choose **Replace** when prompted.
 - Modified column shows a short relative time with a full timestamp on hover
 - Right-pane Finder-style bucket grid when a connection is selected without a bucket
 
+### Copy an object key
+
+Right-click a file, folder, or search result and choose **Copy Object Key**
+for the full path within the bucket, such as `photos/2025/sunset.jpg`.
+Folder prefixes keep their trailing slash.
+
 ### Object Operations
 
 - Upload files
