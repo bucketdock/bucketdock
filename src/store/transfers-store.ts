@@ -15,6 +15,7 @@ import {
   type Connection,
   type ObjectTransfer,
   type ReviewedObject,
+  type TransferOutcome,
   deleteTracked,
 } from "@/lib/tauri";
 
@@ -66,6 +67,7 @@ export type Transfer = NewTransfer & {
   cancelRequested?: boolean;
   waitingForSnapshot?: boolean;
   saveSnapshot?: string;
+  savedPath?: string;
   /** Profile instances are replaced when even a secret-only edit is saved. */
   retryProfiles: Connection[];
   loaded: number;
@@ -90,8 +92,7 @@ interface TransfersStore {
     loaded: number,
     total: number,
     status: TransferStatus,
-    error?: string,
-    cleanupId?: string,
+    details?: Pick<TransferOutcome, "error" | "cleanupId" | "savedPath">,
   ) => void;
   cancel: (id: string) => void;
   retry: (id: string) => Promise<void>;
@@ -167,10 +168,12 @@ async function startTransfer(t: Transfer) {
   try {
     const result = await invokeTransfer(t);
     if (!result) throw new Error("Missing transfer result. Check the destination before retrying.");
-    applyProgress(t.id, result.loaded, result.total, result.status,
-      result.error ?? undefined, result.cleanupId ?? undefined);
+    const { loaded, total, status, ...details } = result;
+    applyProgress(t.id, loaded, total, status, details);
   } catch (error) {
-    applyProgress(t.id, 0, t.total, "failed", error instanceof Error ? error.message : String(error));
+    applyProgress(t.id, 0, t.total, "failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 
@@ -265,7 +268,7 @@ function enqueue(input: NewTransfer, replaceId?: string): string {
       }));
       dispatchWaiting();
     }).catch((error) => {
-      useTransfersStore.getState().applyProgress(t.id, 0, t.total, "failed", String(error));
+      useTransfersStore.getState().applyProgress(t.id, 0, t.total, "failed", { error: String(error) });
     });
   } else {
     dispatchWaiting();
@@ -303,7 +306,7 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
     return enqueue({ kind: "move", name, subtitle, params: { ...location, moveObjects: objects } });
   },
 
-  applyProgress: (id, loaded, total, status, error, cleanupId) => {
+  applyProgress: (id, loaded, total, status, details) => {
     const { items, lastFinished } = get();
     const row = items.find((t) => t.id === id);
     if (!row || isTerminal(row.status)) return;
@@ -314,8 +317,9 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
       loaded: Math.max(row.loaded, loaded),
       total: Math.max(row.total, total),
       cancelRequested: row.cancelRequested && !finished,
-      cleanupId: finished ? cleanupId : row.cleanupId,
-      error,
+      cleanupId: finished ? details?.cleanupId ?? undefined : row.cleanupId,
+      savedPath: status === "done" ? details?.savedPath : undefined,
+      error: details?.error ?? undefined,
     };
     set({
       items: items.map((t) => t === row ? next : t),

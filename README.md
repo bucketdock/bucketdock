@@ -102,6 +102,9 @@ slash. Neither action grants access to the object.
 - Multipart uploads adjust part size for large files. Provider limits still apply.
 - Per-transfer status (queued, running, done, failed, cancelled)
 - Live progress bar for uploads (per-part for multipart), downloads, and copies
+- Completed downloads show the saved filename, including any number added to
+  avoid a name conflict. Hover over the name for the full local path or click
+  the magnifying glass to **Reveal in Finder**.
 - Cancel an individual transfer or a batch. Cancellation cannot reverse a request already accepted by storage.
 - Retry failed uploads, downloads and copies. **Retry cleanup** rechecks both locations and attempts only unconfirmed removals from a verified move. It is available for that session until the row is removed or a connection changes. Review failed deletes again before retrying.
 - **Clear finished** keeps failed rows for review.
@@ -134,7 +137,6 @@ slash. Neither action grants access to the object.
 The following items are not implemented in the current codebase and should not be treated as shipped features:
 
 - object tags
-- Finder reveal or open-downloaded-file action
 - bucket policy inspection
 
 ## Keyboard Shortcuts

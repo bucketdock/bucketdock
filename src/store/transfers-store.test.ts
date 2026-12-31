@@ -76,7 +76,7 @@ describe("move transfers", () => {
 
   it("requires a fresh review after a failed move", () => {
     const id = store().enqueueMove(move);
-    store().applyProgress(id, 0, 0, "failed", "Source changed");
+    store().applyProgress(id, 0, 0, "failed", { error: "Source changed" });
     store().retry(id);
     expect(ipc.transferObjectsTracked).toHaveBeenCalledTimes(1);
     expect(store().items[0].error).toBe("Source changed");
@@ -222,7 +222,7 @@ it("snapshots Save approval before the queued download can begin", async () => {
 
 it("retries only pending native cleanup and discards receipts on removal", async () => {
   const id = store().enqueueMove(move);
-  store().applyProgress(id, 4, 4, "failed", "1 original retained", "receipt");
+  store().applyProgress(id, 4, 4, "failed", { error: "1 original retained", cleanupId: "receipt" });
   vi.mocked(ipc.retryMoveCleanupTracked).mockResolvedValueOnce({
     status: "failed", loaded: 4, total: 4, cleanupId: "second", error: "Access denied",
   });

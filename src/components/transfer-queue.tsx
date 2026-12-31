@@ -6,6 +6,7 @@ import {
   ChevronUp,
   X,
   RotateCw,
+  Search,
   Upload,
   Download,
   ArrowRightLeft,
@@ -14,6 +15,7 @@ import {
   AlertCircle,
   Loader2,
 } from "lucide-react";
+import { toast } from "sonner";
 import { useTransfersStore, type Transfer } from "@/store/transfers-store";
 import { isTauri, type TransferProgressEvent } from "@/lib/tauri";
 import { Button } from "@/components/ui/button";
@@ -42,6 +44,15 @@ function StatusIcon({ status }: { status: Transfer["status"] }) {
   if (status === "cancelled")
     return <X className="w-3.5 h-3.5 text-neutral-400" />;
   return <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin" />;
+}
+
+async function revealDownload(path: string) {
+  try {
+    const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
+    await revealItemInDir(path);
+  } catch {
+    toast.error("Could not reveal the download in Finder. Check that the file still exists.");
+  }
 }
 
 export default function TransferQueue() {
@@ -154,6 +165,8 @@ export default function TransferQueue() {
 
 const TransferRow = React.memo(function TransferRow({ t }: { t: Transfer }) {
   const { cancel, retry, remove } = useTransfersStore.getState();
+  const savedPath = t.kind === "download" && t.status === "done" ? t.savedPath : undefined;
+  const name = savedPath?.split("/").pop() ?? t.name;
   const pct =
     t.total > 0
       ? Math.min(100, Math.round((t.loaded / t.total) * 100))
@@ -170,10 +183,23 @@ const TransferRow = React.memo(function TransferRow({ t }: { t: Transfer }) {
     <div className="px-3 py-2 text-xs">
       <div className="flex items-center gap-2">
         <KindIcon kind={t.kind} />
-        <span className="flex-1 truncate" title={t.name}>
-          {t.kind === "move" && "Move "}{t.name}
+        <span className="flex-1 truncate" title={savedPath ?? t.name}>
+          {t.kind === "move" && "Move "}{name}
         </span>
         <StatusIcon status={t.status} />
+        {savedPath && (
+          <button
+            type="button"
+            onClick={() => void revealDownload(savedPath)}
+            className="p-0.5 rounded hover:bg-black/8 dark:hover:bg-white/8"
+            aria-label="Reveal in Finder"
+            aria-describedby={`saved-path-${t.id}`}
+            title="Reveal in Finder"
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span id={`saved-path-${t.id}`} hidden>{savedPath}</span>
+          </button>
+        )}
         {(t.status === "running" || t.status === "queued") && (
           <button
             type="button"

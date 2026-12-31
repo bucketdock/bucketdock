@@ -427,7 +427,7 @@ impl S3Client {
         key: &str,
         destination: crate::downloads::Download,
         progress: impl FnMut(u64, u64) + Send,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Option<String>)> {
         let resp = self
             .client
             .get_object()

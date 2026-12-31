@@ -42,6 +42,8 @@ pub struct TransferOutcome {
     total: u64,
     error: Option<String>,
     cleanup_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_path: Option<String>,
 }
 
 /// Progress events can arrive late or be missed. Return the final status
@@ -55,7 +57,7 @@ async fn run_tracked<F, Fut>(
 ) -> Result<TransferOutcome>
 where
     F: FnOnce(AppHandle, String, Arc<MoveSummary>) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<u64>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<(u64, Option<String>)>> + Send + 'static,
 {
     let id_for_task = transfer_id.clone();
     let summary = Arc::new(MoveSummary::default());
@@ -80,11 +82,11 @@ where
     let res = handle.await;
     state.transfers.lock().await.remove(&transfer_id);
 
-    let (status, loaded, error) = match res {
-        Ok(Ok(loaded)) => ("done", loaded, None),
-        Ok(Err(e)) => ("failed", 0, Some(e.to_string())),
-        Err(e) if e.is_cancelled() => ("cancelled", 0, summary.interrupted()),
-        Err(e) => ("failed", 0, Some(e.to_string())),
+    let (status, loaded, saved_path, error) = match res {
+        Ok(Ok((loaded, path))) => ("done", loaded, path, None),
+        Ok(Err(e)) => ("failed", 0, None, Some(e.to_string())),
+        Err(e) if e.is_cancelled() => ("cancelled", 0, None, summary.interrupted()),
+        Err(e) => ("failed", 0, None, Some(e.to_string())),
     };
     // Only delete jobs supply an object count. Other jobs report bytes.
     let loaded = if delete_count > 0 {
@@ -104,6 +106,7 @@ where
         total: loaded.max(delete_count),
         error,
         cleanup_id,
+        saved_path,
     })
 }
 
@@ -130,7 +133,7 @@ pub async fn upload_file_tracked(
                 emit(&app, &id, loaded, loaded.max(total));
             })
             .await?;
-        Ok(uploaded)
+        Ok((uploaded, None))
     })
     .await
 }
@@ -254,7 +257,7 @@ pub async fn transfer_objects_tracked(
                     },
                 );
             }
-            result
+            result.map(|bytes| (bytes, None))
         },
     )
     .await
@@ -322,7 +325,7 @@ pub async fn retry_move_cleanup_tracked(
                     .await
                     .insert(id, PendingMove { cleanup, ..pending });
             }
-            result
+            result.map(|bytes| (bytes, None))
         },
     )
     .await
@@ -365,7 +368,7 @@ pub async fn delete_tracked(
                     emit(&app, &id, loaded, total);
                 })
                 .await?;
-            Ok(total)
+            Ok((total, None))
         },
     )
     .await

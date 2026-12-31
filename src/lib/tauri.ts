@@ -399,4 +399,5 @@ export interface TransferOutcome {
   total: number;
   error?: string | null;
   cleanupId?: string | null;
+  savedPath?: string;
 }

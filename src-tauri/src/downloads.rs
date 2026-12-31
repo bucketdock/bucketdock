@@ -158,7 +158,7 @@ impl Download {
         mut stream: ByteStream,
         expected: u64,
         mut progress: impl FnMut(u64, u64),
-    ) -> Result<u64> {
+    ) -> Result<(u64, Option<String>)> {
         let mut loaded = 0;
         let mut last_emit = 0;
         progress(0, expected);
@@ -179,7 +179,16 @@ impl Download {
         self.file.flush().await?;
         self.file.sync_all().await?;
         self.commit()?;
-        Ok(loaded)
+        // A collision can change the name, and the open directory can move.
+        // Read the published path from the file without failing a completed
+        // download if macOS cannot supply a path for Finder.
+        #[cfg(target_os = "macos")]
+        let saved_path = fs::getpath(&self.file)
+            .ok()
+            .and_then(|path| path.into_string().ok());
+        #[cfg(not(target_os = "macos"))]
+        let saved_path = None;
+        Ok((loaded, saved_path))
     }
 
     fn commit(&mut self) -> io::Result<()> {
@@ -298,7 +307,7 @@ mod tests {
         for folder in ["site-a", "site-b"] {
             let relative = format!("{folder}/docs/index.html");
             let mut events = Vec::new();
-            let bytes = Download::start(&relative, dir.path().to_str())
+            let (bytes, _) = Download::start(&relative, dir.path().to_str())
                 .unwrap()
                 .write(ByteStream::from_static(b"content"), 7, |n, total| {
                     events.push((n, total))
@@ -325,11 +334,16 @@ mod tests {
         assert!(interrupted.is_err());
         assert_eq!(fs::read(&destination).unwrap(), b"prior");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        Download::start(path, None)
+        let (_, saved_path) = Download::start(path, None)
             .unwrap()
             .write(ByteStream::from_static(b"replacement"), 11, |_, _| {})
             .await
             .unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            Path::new(saved_path.as_ref().unwrap()),
+            destination.canonicalize().unwrap()
+        );
         assert_eq!(fs::read(&destination).unwrap(), b"replacement");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -363,10 +377,15 @@ mod tests {
             .write(ByteStream::from_static(b"first"), 5, |_, _| {})
             .await
             .unwrap();
-        second
+        let (_, saved_path) = second
             .write(ByteStream::from_static(b"second"), 6, |_, _| {})
             .await
             .unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            Path::new(saved_path.as_ref().unwrap()),
+            dir.path().canonicalize().unwrap().join("photo (2).jpg")
+        );
         Download::start("photo.jpg", root)
             .unwrap()
             .write(ByteStream::from_static(b"third"), 5, |_, _| {})
@@ -463,10 +482,15 @@ mod tests {
         let pending = Download::start("local/file", root).unwrap();
         fs::rename(dir.path().join("local"), dir.path().join("original")).unwrap();
         symlink(other.path(), dir.path().join("local")).unwrap();
-        pending
+        let (_, saved_path) = pending
             .write(ByteStream::from_static(b"file"), 4, |_, _| {})
             .await
             .unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            Path::new(saved_path.as_ref().unwrap()),
+            dir.path().canonicalize().unwrap().join("original/file")
+        );
         assert_eq!(fs::read(dir.path().join("original/file")).unwrap(), b"file");
         assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
     }
