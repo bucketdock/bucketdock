@@ -12,6 +12,7 @@ import {
   Search,
 } from "lucide-react";
 import { Modal } from "@/components/ui/modal";
+import { TransferPreview } from "@/components/transfer-preview";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { Label } from "@/components/ui/label";
@@ -57,6 +58,17 @@ interface TreeNode {
   expanded: boolean;
 }
 
+type ConflictChoice = "skip" | "keep";
+
+interface Review {
+  original: TransferGroup[];
+  existing: Set<string>;
+  // A null plan means the user still needs to choose how to handle conflicts.
+  resolved: TransferGroup[] | null;
+  choice?: ConflictChoice;
+  changedSources?: Set<string>;
+}
+
 function emptyTree(): Record<string, TreeNode> {
   return {
     "": { children: null, loading: false, error: null, expanded: true },
@@ -88,10 +100,7 @@ function CopySession({
   const [dstBucket, setDstBucket] = React.useState("");
   const [selectedPrefix, setSelectedPrefix] = React.useState("");
   const [tree, setTree] = React.useState(emptyTree);
-  const [conflicts, setConflicts] = React.useState<{
-    groups: TransferGroup[];
-    existing: Set<string>;
-  } | null>(null);
+  const [review, setReview] = React.useState<Review | null>(null);
   const generation = React.useRef(0);
   const requests = React.useRef(new Map<string, symbol>());
   const [profiles] = React.useState(connections);
@@ -146,7 +155,7 @@ function CopySession({
     setSelectedPrefix("");
     setNewFolderName("");
     setShowNewFolderInput(false);
-    setConflicts(null);
+    setReview(null);
   }
 
   React.useEffect(() => {
@@ -228,7 +237,7 @@ function CopySession({
   function selectDestination(prefix: string) {
     if (busy) return;
     setSelectedPrefix(prefix);
-    setConflicts(null);
+    setReview(null);
     setNewFolderName("");
     setShowNewFolderInput(false);
     if (!tree[prefix]?.children && !tree[prefix]?.loading) void loadChildren(prefix);
@@ -270,7 +279,7 @@ function CopySession({
       setNewFolderName("");
 
       setSelectedPrefix(fullPrefix);
-      setConflicts(null);
+      setReview(null);
       setTreeFilter("");
       setTree((tree) => Object.fromEntries(Object.entries(tree).map(([path, node]) =>
         [path, selectedPrefix.startsWith(path) ? { ...node, expanded: true } : node],
@@ -302,7 +311,9 @@ function CopySession({
     dstBucket, dstPrefixRaw: selectedPrefix,
   };
 
-  async function handleConfirm(choice?: "skip" | "keep") {
+  const needsPreview = keys.length > 1 || keys[0]?.endsWith("/");
+
+  async function handleConfirm(choice?: ConflictChoice) {
     if (!canSubmit || !src || !dst) return;
     const session = generation.current;
     const active = () => {
@@ -314,37 +325,60 @@ function CopySession({
     if (!active()) return;
     setExpanding(true);
     try {
-      const original = choice && conflicts
-        ? conflicts.groups
-        : await planTransfer(target, active, snapshot, mode);
+      // Pin the original listing and ETags across decisions and confirmation.
+      const original = review?.original ?? await planTransfer(target, active, snapshot, mode);
       if (!active()) return;
-      const reviewed = conflicts?.existing ?? new Set<string>();
+      const reviewed = review?.existing ?? new Set<string>();
+      let groups = choice
+        ? resolveConflicts(original, reviewed, choice, target)
+        : review?.resolved ?? original;
+
+      // Skip only removes groups. Recheck the remaining paths on confirmation.
+      if (choice === "skip") {
+        setReview({ original, existing: reviewed, resolved: groups, choice });
+        return;
+      }
+
       const taken = new Set(reviewed);
-      let groups = original;
+      const changedSources = new Set<string>();
+      const resolution = choice ?? review?.choice;
+      let needsConfirmation = !review?.resolved && (needsPreview || choice === "keep");
       let objects: ObjectTransfer[];
       for (let attempt = 0; ; attempt++) {
-        if (choice) groups = resolveConflicts(original, taken, choice, target);
         objects = checkedObjects(target, groups);
-        if (!objects.length) {
-          toast.error("All items skipped. No changes were made.");
-          setConflicts(null);
-          return;
-        }
+        if (!objects.length) return;
         const outputKeys = objects.map((o) => o.dstKey);
         const folders = groups.map((group) => group.target).filter((key) => key.endsWith("/"));
         const occupied = await existingObjects(dstConnId, dstBucket, outputKeys, folders);
         if (!active()) return;
         if (!occupied.length) break;
         for (const key of occupied) taken.add(key);
+        if (review) {
+          for (const group of groups) {
+            if (hasConflict(group, taken)) changedSources.add(group.source);
+          }
+        }
         // Only retry numbered alternatives automatically. A newly occupied
         // original destination needs a fresh decision.
-        if (choice !== "keep" || attempt >= 9 || original.some((group) =>
+        if (resolution !== "keep" || attempt >= 9 || original.some((group) =>
           hasConflict(group, taken) && !hasConflict(group, reviewed)
         )) {
-          setConflicts({ groups: original, existing: taken });
+          setReview({ original, existing: taken, resolved: null, changedSources });
           return;
         }
+        groups = resolveConflicts(original, taken, "keep", target);
+        // Never queue a replacement path until the user has seen and confirmed it.
+        needsConfirmation = true;
       }
+
+      if (needsConfirmation) {
+        setReview({
+          original, existing: taken, resolved: groups,
+          choice: resolution, changedSources: review?.resolved ? changedSources : undefined,
+        });
+        return;
+      }
+
       const location = { srcConnectionId, srcBucket, dstConnectionId: dstConnId, dstBucket };
       if (mode === "move") {
         enqueueMove({
@@ -378,7 +412,7 @@ function CopySession({
     ? `${dstBucket}/${selectedPrefix}`
     : `${dstBucket}/`;
 
-  const preview = keys.length === 1 && keys[0].startsWith(srcPrefix) && keys[0] !== srcPrefix
+  const singleTarget = keys.length === 1 && keys[0].startsWith(srcPrefix) && keys[0] !== srcPrefix
     ? targetKey(target, keys[0])
     : null;
 
@@ -588,7 +622,28 @@ function CopySession({
   }
 
   const verb = mode === "move" ? "Move" : "Copy";
-  const occupied = conflicts?.groups.filter((group) => hasConflict(group, conflicts.existing)) ?? [];
+  if (current && review?.resolved && src && dst) {
+    return (
+      <TransferPreview
+        key={review.existing.size}
+        mode={mode}
+        source={{ connection: src.name, bucket: srcBucket }}
+        destination={{ connection: dst.name, bucket: dstBucket }}
+        original={review.original}
+        resolved={review.resolved}
+        changedSources={review.changedSources}
+        checking={expanding}
+        onBack={() => setReview(review.existing.size
+          ? { original: review.original, existing: review.existing, resolved: null }
+          : null)}
+        onCancel={close}
+        onConfirm={() => handleConfirm()}
+      />
+    );
+  }
+
+  const conflicts = review?.resolved === null ? review : null;
+  const occupied = conflicts?.original.filter((group) => hasConflict(group, conflicts.existing)) ?? [];
 
   return (
     <Modal
@@ -611,26 +666,33 @@ function CopySession({
               disabled={!canSubmit}
               data-testid="copy-confirm-button"
             >
-              {expanding ? "Checking…" : verb}
+              {expanding ? "Checking…" : needsPreview ? `Review ${mode}` : verb}
             </Button>
           )}
         </>
       }
     >
       <div className="flex flex-col gap-3">
-        <p className="text-xs text-neutral-500 dark:text-neutral-400">
-          {fileCount} file{fileCount === 1 ? "" : "s"}
-          {folderCount > 0 && (
-            <>
-              {", "}
-              {folderCount} folder{folderCount === 1 ? "" : "s"} (contents
-              expanded)
-            </>
-          )}
-        </p>
-        <p className="text-xs text-neutral-500 dark:text-neutral-400">
-          Copies preserve standard content headers and user metadata. Destination permissions and bucket settings may differ.
-        </p>
+        {current && conflicts ? (
+          <div role="alert" className="space-y-1 rounded-md bg-amber-500/10 px-3 py-2 text-xs">
+            {!!conflicts.changedSources?.size && <p>Destinations changed. Choose how to handle the conflicts again.</p>}
+            <p className="font-medium">
+              {occupied.length === 1 ? "One destination already exists" : `${occupied.length} destinations already exist`}
+            </p>
+            <ul tabIndex={0} className="max-h-16 overflow-y-auto font-mono wrap-anywhere whitespace-pre-wrap">
+              {occupied.map(({ target }) => <li key={target}>{dstBucket}/{target}</li>)}
+            </ul>
+            <p>Keep both adds a number to each conflicting name. Skip leaves these items at the source, including entire folders.</p>
+          </div>
+        ) : (
+          <div className="space-y-1 text-xs text-neutral-500 dark:text-neutral-400">
+            <p>
+              {fileCount} file{fileCount === 1 ? "" : "s"}
+              {folderCount > 0 && `, ${folderCount} folder${folderCount === 1 ? "" : "s"} (including contents)`}
+            </p>
+            <p>Copies preserve standard content headers and user metadata. Destination permissions and bucket settings may differ.</p>
+          </div>
+        )}
 
         <div className="grid grid-cols-2 gap-3">
           <div>
@@ -740,21 +802,10 @@ function CopySession({
           </span>
         </div>
 
-        {ready && preview && !conflicts && (
-          <p className="text-xs break-all max-h-12 overflow-y-auto">Final path <code>{dstBucket}/{preview}</code></p>
+        {ready && singleTarget && !review && (
+          <p className="text-xs wrap-anywhere whitespace-pre-wrap max-h-12 overflow-y-auto">Final path <code>{dstBucket}/{singleTarget}</code></p>
         )}
-        {keys.length > 1 && <p className="text-xs">Keep folders · Paths are relative to the current folder.</p>}
-        {current && conflicts && (
-          <div role="alert" className="text-xs space-y-1">
-            <p className="font-medium">
-              {occupied.length === 1 ? "One destination already exists" : `${occupied.length} destinations already exist`}
-            </p>
-            <ul className="max-h-12 overflow-y-auto font-mono break-all">
-              {occupied.map(({ target }) => <li key={target}>{dstBucket}/{target}</li>)}
-            </ul>
-            <p>Keep both adds a number to each name. Skip leaves these items at the source, including entire folders.</p>
-          </div>
-        )}
+        {keys.length > 1 && !review && <p className="text-xs">Keep folders · Paths are relative to the current folder.</p>}
       </div>
     </Modal>
   );

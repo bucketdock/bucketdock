@@ -346,14 +346,21 @@ describe("CopyToModal destination filter", () => {
 });
 
 describe("transfer safety", () => {
-  async function submit(keys: string[], folder = "photos/") {
+  async function submit(keys: string[], mode: "copy" | "move" = "move") {
     const user = userEvent.setup();
-    renderModal({ keys, mode: "move" });
-    await user.click(await screen.findByTestId("copy-tree-row-" + folder));
+    renderModal({ keys, mode });
+    await user.click(await screen.findByTestId("copy-tree-row-photos/"));
     const submit = screen.getByTestId("copy-confirm-button");
     await waitFor(() => expect(submit).toBeEnabled());
     await user.click(submit);
     return user;
+  }
+
+  async function confirm(user: ReturnType<typeof userEvent.setup>, label: string) {
+    const button = await screen.findByRole("button", { name: label });
+    expect(enqueueCopyMock).not.toHaveBeenCalled();
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+    await user.click(button);
   }
 
   it("blocks a nested move to the actual parent before listing the source", async () => {
@@ -363,13 +370,147 @@ describe("transfer safety", () => {
   });
 
   it("preserves paths when two selected files share a name", async () => {
-    await submit(["a/report.csv", "b/report.csv"]);
+    const user = await submit(["a/report.csv", "b/report.csv"]);
+    const paths = screen.getByRole("region", { name: "Transfer paths" });
+    for (const key of ["a/report.csv", "b/report.csv"]) {
+      const row = within(paths).getByText("src-bucket/" + key).closest("tr")!;
+      expect(within(row).getByText("src-bucket/photos/" + key)).toBeVisible();
+    }
     expect(existingObjectsMock).toHaveBeenCalledWith(
       "c1", "src-bucket", ["photos/a/report.csv", "photos/b/report.csv"], [],
     );
+    await confirm(user, "Move 2 objects");
     expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([
       { dstKey: "photos/a/report.csv" }, { dstKey: "photos/b/report.csv" },
     ]);
+  });
+
+  it("copies only the reviewed objects as a single batch across buckets", async () => {
+    const user = userEvent.setup();
+    listKeysUnderMock.mockResolvedValue([{ key: "a/" }, { key: "a/notes.txt" }]);
+    existingObjectsMock.mockResolvedValueOnce(["omit.txt"]);
+    renderModal({ keys: ["a/", "omit.txt"] });
+    await screen.findByTestId("copy-tree-row-photos/");
+    await user.selectOptions(screen.getAllByRole("combobox")[1], "dst-bucket");
+    await user.click(screen.getByRole("button", { name: "Review copy" }));
+    await user.click(await screen.findByRole("button", { name: "Skip" }));
+
+    expect(screen.getByText("2 objects to copy · 1 skipped")).toBeVisible();
+    expect(screen.getByText("src-bucket/omit.txt").closest("tr")).toHaveTextContent("Skipped");
+    expect(screen.getByText("dst-bucket/a/notes.txt")).toBeVisible();
+    expect(existingObjectsMock).toHaveBeenCalledOnce();
+    await confirm(user, "Copy 2 objects");
+    expect(existingObjectsMock).toHaveBeenCalledTimes(2);
+    expect(existingObjectsMock).toHaveBeenLastCalledWith("c1", "dst-bucket", ["a/", "a/notes.txt"], ["a/"]);
+    expect(listKeysUnderMock).toHaveBeenCalledOnce();
+    const batchId = enqueueCopyMock.mock.calls[0][0].batchId;
+    expect(batchId).toBeTruthy();
+    expect(enqueueCopyMock.mock.calls).toMatchObject([
+      [{ batchId, srcKey: "a/", dstBucket: "dst-bucket", dstKey: "a/" }],
+      [{ batchId, srcKey: "a/notes.txt", dstBucket: "dst-bucket", dstKey: "a/notes.txt" }],
+    ]);
+    expect(enqueueMoveMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["copy", "move"] as const)("requires a new %s confirmation when a numbered path becomes occupied", async (mode) => {
+    existingObjectsMock
+      .mockResolvedValueOnce(["photos/f.csv"])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(["photos/f (2).csv"]);
+    const user = await submit(["f.csv"], mode);
+    const label = mode === "move" ? "Move 1 object" : "Copy 1 object";
+    await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    expect(screen.getByText("src-bucket/photos/f (2).csv")).toBeVisible();
+    await confirm(user, label);
+    expect(screen.getByRole("alert")).toHaveTextContent(/updated paths/);
+    expect(screen.queryByText("src-bucket/photos/f (2).csv")).toBeNull();
+    expect(screen.getByText("src-bucket/photos/f (3).csv")).toBeVisible();
+    await confirm(user, label);
+    expect(existingObjectsMock).toHaveBeenLastCalledWith("c1", "src-bucket", ["photos/f (3).csv"], []);
+    const queued = mode === "move" ? enqueueMoveMock.mock.calls[0][0].objects[0] : enqueueCopyMock.mock.calls[0][0];
+    expect(queued).toMatchObject({ srcKey: "f.csv", dstKey: "photos/f (3).csv" });
+  });
+
+  it("asks again for new conflicts and lets the user reverse an all-skipped decision", async () => {
+    listKeysUnderMock.mockResolvedValue([{ key: "a/x", etag: "original" }]);
+    existingObjectsMock.mockResolvedValueOnce([]).mockResolvedValueOnce(["photos/a/"]);
+    const user = await submit(["a/"]);
+    await confirm(user, "Move 1 object");
+    expect(screen.getByRole("alert")).toHaveTextContent("photos/a/");
+    await user.click(screen.getByRole("button", { name: "Skip" }));
+    expect(screen.getByText("0 objects to move · 1 skipped")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Move 0 objects" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Keep both" }));
+    expect(screen.getByText("src-bucket/photos/a (2)/x")).toBeVisible();
+    await confirm(user, "Move 1 object");
+    expect(listKeysUnderMock).toHaveBeenCalledOnce();
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([
+      { srcKey: "a/x", dstKey: "photos/a (2)/x", etag: "original" },
+    ]);
+  });
+
+  it("pages a large folder and discards the old paths after choosing a different destination", async () => {
+    listKeysUnderMock.mockResolvedValue(Array.from({ length: 101 }, (_, i) => ({ key: `a/${i}.txt` })));
+    const user = await submit(["a/"], "copy");
+    expect(screen.getByText("src-bucket/photos/a/0.txt")).toBeVisible();
+    expect(screen.queryByText("src-bucket/photos/a/100.txt")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByText("src-bucket/photos/a/100.txt")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByTestId("copy-tree-row-docs/"));
+    await user.click(screen.getByRole("button", { name: "Review copy" }));
+    expect(screen.queryByText("src-bucket/photos/a/0.txt")).toBeNull();
+    expect(screen.getByText("src-bucket/docs/a/0.txt")).toBeVisible();
+    expect(enqueueCopyMock).not.toHaveBeenCalled();
+  });
+
+  it("shows a late name change first even if the file was on a later page", async () => {
+    listKeysUnderMock.mockResolvedValue(Array.from({ length: 100 }, (_, i) => ({ key: `a/${i}.txt` })));
+    existingObjectsMock.mockResolvedValueOnce(["photos/f.csv"])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(["photos/f (2).csv"]);
+    const user = await submit(["a/", "f.csv"], "copy");
+    await user.click(screen.getByRole("button", { name: "Keep both" }));
+    expect(screen.queryByText("src-bucket/photos/f (2).csv")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByText("src-bucket/photos/f (2).csv")).toBeVisible();
+    await confirm(user, "Copy 101 objects");
+    expect(screen.getByRole("alert")).toHaveTextContent(/updated paths/);
+    expect(screen.getByText("1 to 100 of 101")).toBeVisible();
+    const first = screen.getAllByRole("row")[1];
+    expect(first).toHaveTextContent("src-bucket/photos/f (3).csv");
+    expect(first).toHaveTextContent("Updated");
+    await confirm(user, "Copy 101 objects");
+    expect(enqueueCopyMock).toHaveBeenCalledTimes(101);
+    expect(enqueueCopyMock.mock.calls[100][0]).toMatchObject({ srcKey: "f.csv", dstKey: "photos/f (3).csv" });
+  });
+
+  it("rechecks the remaining destinations only on confirmation after Skip", async () => {
+    existingObjectsMock.mockResolvedValueOnce(["photos/a"]).mockResolvedValueOnce(["photos/b"]);
+    const user = await submit(["a", "b", "c"]);
+    await user.click(screen.getByRole("button", { name: "Skip" }));
+    expect(existingObjectsMock).toHaveBeenCalledOnce();
+    await confirm(user, "Move 2 objects");
+    expect(existingObjectsMock).toHaveBeenLastCalledWith("c1", "src-bucket", ["photos/b", "photos/c"], []);
+    expect(screen.getByRole("alert")).toHaveTextContent("2 destinations already exist");
+    await user.click(screen.getByRole("button", { name: "Skip" }));
+    expect(screen.getByText("1 object to move · 2 skipped")).toBeVisible();
+    await confirm(user, "Move 1 object");
+    expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([{ srcKey: "c", dstKey: "photos/c" }]);
+  });
+
+  it("never queues a failed or cancelled final destination check", async () => {
+    const user = await submit(["a", "b"], "copy");
+    existingObjectsMock.mockRejectedValueOnce(new Error("Access denied"));
+    await confirm(user, "Copy 2 objects");
+    let finish!: (keys: string[]) => void;
+    existingObjectsMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await confirm(user, "Copy 2 objects");
+    expect(screen.getByRole("button", { name: "Checking…" })).toBeDisabled();
+    await user.keyboard("{Escape}");
+    await act(async () => finish([]));
+    expect(enqueueCopyMock).not.toHaveBeenCalled();
   });
 
   it("pins metadata for missing file and folder ETags before conflict review", async () => {
@@ -377,6 +518,7 @@ describe("transfer safety", () => {
     existingObjectsMock.mockResolvedValueOnce(["photos/file.txt"]);
     const user = await submit(["file.txt", "a/"]);
     await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    await confirm(user, "Move 3 objects");
     expect(getObjectMetadataMock.mock.calls).toEqual([
       ["c1", "src-bucket", "file.txt"], ["c1", "src-bucket", "a/"],
     ]);
@@ -408,7 +550,9 @@ describe("transfer safety", () => {
 
   it("moves empty folders as objects, including nested markers", async () => {
     listKeysUnderMock.mockResolvedValue([{ key: "a/", etag: "v1" }, { key: "a/b/", etag: "v2" }]);
-    await submit(["a/"]);
+    const user = await submit(["a/"]);
+    expect(screen.getByText("src-bucket/photos/a/b/")).toBeVisible();
+    await confirm(user, "Move 2 objects");
     expect(enqueueMoveMock.mock.calls[0][0].objects).toEqual([
       { sourceFolder: "a/", srcKey: "a/", dstKey: "photos/a/", etag: "v1" },
       { sourceFolder: "a/", srcKey: "a/b/", dstKey: "photos/a/b/", etag: "v2" },
@@ -430,6 +574,9 @@ describe("transfer safety", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("src-bucket/photos/f.csv");
     expect(enqueueMoveMock).not.toHaveBeenCalled();
     await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    expect(screen.getByText("src-bucket/photos/f (3).csv")).toBeVisible();
+    expect(screen.getByText("Renamed")).toBeVisible();
+    await confirm(user, "Move 1 object");
     expect(enqueueMoveMock.mock.calls[0][0].objects[0].dstKey).toBe("photos/f (3).csv");
   });
 
@@ -447,6 +594,7 @@ describe("transfer safety", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("photos/a/");
 
     await user.click(screen.getByRole("button", { name: "Skip" }));
+    await confirm(user, "Move 1 object");
     expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([{ srcKey: "unchanged" }]);
     expect(listKeysUnderMock).toHaveBeenCalledTimes(1);
   });
@@ -458,6 +606,7 @@ describe("transfer safety", () => {
     existingObjectsMock.mockResolvedValueOnce(["photos/a/x"]);
     const user = await submit(["a/", "a (2)/"]);
     await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    await confirm(user, "Move 2 objects");
     expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([
       { srcKey: "a/x", dstKey: "photos/a (3)/x" },
       { srcKey: "a (2)/y", dstKey: "photos/a (2)/y" },
@@ -468,6 +617,7 @@ describe("transfer safety", () => {
     existingObjectsMock.mockResolvedValueOnce(["photos/f.csv"]);
     const user = await submit(["f.csv", "photos/f (2).csv"]);
     await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    await confirm(user, "Move 2 objects");
     expect(enqueueMoveMock).toHaveBeenCalledTimes(1);
     expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([
       { srcKey: "f.csv", dstKey: "photos/f (3).csv" },
@@ -480,6 +630,8 @@ describe("transfer safety", () => {
     existingObjectsMock.mockResolvedValueOnce(["photos/a/"]).mockResolvedValueOnce(["photos/a (2)/"]);
     const user = await submit(["a/"]);
     await user.click(await screen.findByRole("button", { name: "Keep both" }));
+    expect(screen.getByText("src-bucket/photos/a (3)/file")).toBeVisible();
+    await confirm(user, "Move 1 object");
     expect(existingObjectsMock).toHaveBeenLastCalledWith(
       "c1", "src-bucket", ["photos/a (3)/file"], ["photos/a (3)/"],
     );
@@ -494,6 +646,7 @@ describe("transfer safety", () => {
     existingObjectsMock.mockResolvedValueOnce(["photos/a/"]);
     const user = await submit(["a/", "unrelated"]);
     await user.click(await screen.findByRole("button", { name: "Skip" }));
+    await confirm(user, "Move 1 object");
     expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([{ srcKey: "unrelated" }]);
   });
 
@@ -516,6 +669,9 @@ describe("transfer safety", () => {
     existingObjectsMock.mockResolvedValueOnce(["photos/a/x"]);
     const user = await submit(["a/", "b"]);
     await user.click(await screen.findByRole("button", { name: "Skip" }));
+    expect(screen.getByText("1 object to move · 2 skipped")).toBeVisible();
+    expect(screen.getAllByText("Skipped")).toHaveLength(2);
+    await confirm(user, "Move 1 object");
     expect(enqueueMoveMock.mock.calls[0][0].objects).toMatchObject([{ srcKey: "b" }]);
     expect(listKeysUnderMock).toHaveBeenCalledTimes(1);
   });
@@ -593,21 +749,25 @@ it("blocks equivalent endpoints with different host case, default ports and trai
   expect(enqueueMoveMock).not.toHaveBeenCalled();
 });
 
-it("invalidates a pending move when a refreshed listing shows a new source ETag", async () => {
+it.each(["planning", "confirming"])("invalidates a move when a source ETag changes while %s", async (step) => {
   const user = userEvent.setup();
   let finish!: (value: string[]) => void;
+  if (step === "confirming") existingObjectsMock.mockResolvedValueOnce([]);
   existingObjectsMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
   const props = {
     open: true, onClose: () => {}, srcConnectionId: "c1", srcBucket: "src-bucket",
-    keys: ["report.pdf"], mode: "move" as const,
+    keys: step === "planning" ? ["report.pdf"] : ["report.pdf", "notes.txt"], mode: "move" as const,
   };
-  const modal = renderModal({ ...props, sourceEtags: new Map([["report.pdf", "old"]]) });
+  const etags = (report: string) => new Map([["report.pdf", report], ["notes.txt", "v1"]]);
+  const modal = renderModal({ ...props, sourceEtags: etags("old") });
   await user.click(await screen.findByTestId("copy-tree-row-photos/"));
   await user.click(screen.getByTestId("copy-confirm-button"));
-  await waitFor(() => expect(existingObjectsMock).toHaveBeenCalledTimes(1));
-  modal.rerender(<CopyToModal {...props} sourceEtags={new Map([["report.pdf", "new"]])} />);
+  if (step === "confirming") await user.click(await screen.findByRole("button", { name: "Move 2 objects" }));
+  expect(screen.getByRole("button", { name: "Checking…" })).toBeDisabled();
+  modal.rerender(<CopyToModal {...props} sourceEtags={etags("new")} />);
   await act(async () => finish([]));
   expect(enqueueMoveMock).not.toHaveBeenCalled();
+  expect(screen.getByText(/Source changed/i)).toBeVisible();
   expect(screen.getByTestId("copy-confirm-button")).toBeDisabled();
 });
 
