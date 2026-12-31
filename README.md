@@ -166,6 +166,12 @@ to create one. If a name is taken, **Keep both** adds a number to the
 incoming name. **Skip** leaves the conflicting item at the source. Skipping
 a folder skips everything inside it.
 
+For folders, multiple items, or name conflicts, review the source and
+destination paths, numbered names, and skipped objects before confirming.
+If a destination becomes unavailable and a path changes, BucketDock asks
+you to confirm again. A single file with no conflict goes straight to the
+queue when you choose **Copy** or **Move**.
+
 <details>
 <summary>View the destination picker</summary>
 
